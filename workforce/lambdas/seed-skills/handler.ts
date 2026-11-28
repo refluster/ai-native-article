@@ -106,6 +106,7 @@ async function seedOne(
     version: meta.version,
     status: meta.status,
     deliverable: meta.deliverable,
+    config_schema: meta.config_schema,
     cost_class: meta.cost_class,
     owners: meta.owners,
     improvement_agent: meta.improvement_agent,
@@ -136,6 +137,7 @@ async function seedOne(
         description,
         body,
         deliverable: meta.deliverable,
+        config_schema: meta.config_schema,
       };
       const synced: SkillMetaRow = {
         ...existing,

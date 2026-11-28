@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   validateAgentCreate,
   validateBudgetOverride,
+  validateConfigSchema,
   validateIdentityCoherence,
   validateIdentityPatch,
   W3_BUDGET_CAP_USD,
@@ -363,6 +364,133 @@ describe("validateIdentityCoherence — S19 role ↔ prompt header title (ML-014
         ctx(),
       ).map((x) => x.rule),
     ).toEqual([]);
+  });
+});
+
+describe("validateConfigSchema — FU-018 per-skill config schema validation", () => {
+  const schema = (over: Record<string, unknown> = {}) => ({
+    required: ["lens_name"],
+    properties: {
+      lens_name: { type: "string" },
+      model_override: { type: "string" },
+      tag_count: { type: "number" },
+      flags: { type: "array" },
+      status: { enum: ["draft", "published"] },
+    },
+    additionalProperties: false,
+    ...over,
+  });
+
+  it("accepts a config that satisfies the full schema", () => {
+    expect(
+      validateConfigSchema(schema(), { lens_name: "weekly", model_override: "anthropic:claude-sonnet-4-6" }, "bindings[0]"),
+    ).toEqual([]);
+  });
+
+  it("S9-config-required: flags a missing required key", () => {
+    const v = validateConfigSchema(schema(), {}, "bindings[0]");
+    expect(v.map((x) => x.rule)).toContain("S9-config-required");
+    expect(v[0]!.msg).toContain('"lens_name"');
+  });
+
+  it("S9-config-type: flags a type mismatch", () => {
+    const v = validateConfigSchema(schema(), { lens_name: "ok", tag_count: "five" }, "bindings[0]");
+    expect(v.map((x) => x.rule)).toContain("S9-config-type");
+    expect(v[0]!.msg).toContain('"number"');
+    expect(v[0]!.msg).toContain('"string"');
+  });
+
+  it("S9-config-type: accepts array typed as array (not typeof)", () => {
+    expect(
+      validateConfigSchema(schema(), { lens_name: "ok", flags: ["a", "b"] }, "bindings[0]"),
+    ).toEqual([]);
+  });
+
+  it("S9-config-type: rejects a plain object when array is expected", () => {
+    const v = validateConfigSchema(schema(), { lens_name: "ok", flags: { a: 1 } }, "bindings[0]");
+    expect(v.map((x) => x.rule)).toContain("S9-config-type");
+  });
+
+  it("S9-config-enum: flags a value not in the allowed list", () => {
+    const v = validateConfigSchema(schema(), { lens_name: "ok", status: "pending" }, "bindings[0]");
+    expect(v.map((x) => x.rule)).toContain("S9-config-enum");
+    expect(v[0]!.msg).toContain("draft, published");
+  });
+
+  it("S9-config-enum: accepts a value in the allowed list", () => {
+    expect(
+      validateConfigSchema(schema(), { lens_name: "ok", status: "draft" }, "bindings[0]"),
+    ).toEqual([]);
+  });
+
+  it("S9-config-additional: flags extra keys when additionalProperties is false", () => {
+    const v = validateConfigSchema(schema(), { lens_name: "ok", unexpected_key: true }, "bindings[0]");
+    expect(v.map((x) => x.rule)).toContain("S9-config-additional");
+    expect(v[0]!.msg).toContain("unexpected_key");
+  });
+
+  it("allows extra keys when additionalProperties is not false", () => {
+    const relaxed = schema({ additionalProperties: true });
+    expect(
+      validateConfigSchema(relaxed, { lens_name: "ok", unexpected_key: true }, "bindings[0]"),
+    ).toEqual([]);
+  });
+
+  it("optional keys absent from config are not an error", () => {
+    expect(
+      validateConfigSchema(schema(), { lens_name: "ok" }, "bindings[0]"),
+    ).toEqual([]);
+  });
+
+  it("empty schema (no required, no properties) accepts any config", () => {
+    expect(
+      validateConfigSchema({}, { anything: 42 }, "bindings[0]"),
+    ).toEqual([]);
+  });
+});
+
+describe("validateIdentityPatch — config schema integration (FU-018)", () => {
+  it("validates binding config against skill schema when skillConfigSchema is provided", () => {
+    const c = ctx({
+      skillConfigSchema: () => ({
+        required: ["lens_name"],
+        properties: { lens_name: { type: "string" } },
+        additionalProperties: false,
+      }),
+    });
+    // missing required lens_name
+    const v = rules({ bindings: [ccrBinding({ config: { other: 1 } })] }, c);
+    expect(v).toContain("S9-config-required");
+    expect(v).toContain("S9-config-additional");
+  });
+
+  it("passes when config satisfies the skill schema", () => {
+    const c = ctx({
+      skillConfigSchema: () => ({
+        required: ["lens_name"],
+        properties: { lens_name: { type: "string" } },
+      }),
+    });
+    expect(rules({ bindings: [ccrBinding({ config: { lens_name: "weekly" } })] }, c)).toEqual([]);
+  });
+
+  it("backward compat: no violations when skill has no schema", () => {
+    expect(rules({ bindings: [ccrBinding({ config: { anything: true } })] })).toEqual([]);
+  });
+
+  it("backward compat: no violations when binding has no config", () => {
+    const c = ctx({
+      skillConfigSchema: () => ({
+        required: ["lens_name"],
+        properties: { lens_name: { type: "string" } },
+      }),
+    });
+    expect(rules({ bindings: [ccrBinding()] }, c)).toEqual([]);
+  });
+
+  it("skillConfigSchema not provided — schema check is skipped entirely", () => {
+    const noSchema = ctx({ skillConfigSchema: undefined });
+    expect(rules({ bindings: [ccrBinding({ config: { bad: "value" } })] }, noSchema)).toEqual([]);
   });
 });
 

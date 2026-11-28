@@ -142,6 +142,42 @@
       "minimum": 0,
       "maximum": 20,
       "description": "Epic-012 Story 1: how many past executions the runner semantically recalls and injects into this skill's prompt at run time. Omitted → runner default (RECALL_K_DEFAULT=3). Set 0 to opt a cheap/deterministic skill out of the recall packet. Capped at 20 to bound prompt budget + recall latency."
+    },
+    "config_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true,
+          "description": "Config keys that MUST be present in every binding for this skill."
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": ["string", "number", "boolean", "array", "object"],
+                "description": "Expected JS typeof (or 'array' for Array.isArray). Mutual with enum."
+              },
+              "enum": {
+                "type": "array",
+                "description": "Allowed values. Mutual with type."
+              }
+            }
+          },
+          "description": "Per-property constraints. Keys are config property names."
+        },
+        "additionalProperties": {
+          "type": "boolean",
+          "description": "When false, any config key not listed in properties is a violation."
+        }
+      },
+      "description": "FU-018: optional JSON Schema subset for the binding config block. When present, the write-time validator (agent-config.ts S9-config-* rules) checks every binding targeting this skill has a conforming config. Supported keywords: required, properties (type or enum per property), additionalProperties. Absent → config contents are unchecked."
     }
   }
 }
