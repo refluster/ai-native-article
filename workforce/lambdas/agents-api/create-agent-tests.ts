@@ -221,6 +221,45 @@ describe("POST /agents — create (ADR-0007)", () => {
     expect(status).toBe(201);
   });
 
+  it("enforces the skill's config_schema through the handler (S9-config-*)", async () => {
+    // N1 (#920): the validator is unit-tested, but dropping the handler's
+    // skillConfigSchema wiring would have failed no test. Drive it end to end.
+    rows.set(key("SKILL#feed-post", "META"), {
+      pk: "SKILL#feed-post",
+      sk: "META",
+      name: "feed-post",
+      owners: ["tessa"],
+      config_schema: {
+        properties: { cycle_cap: { type: "number" }, sign_off_persona: { type: "string" } },
+        additionalProperties: false,
+      },
+    });
+    const binding = (config: Record<string, unknown>) => ({
+      skill: "feed-post",
+      executor: "claude-code-routine",
+      routine_spec: "workforce/docs/routines/agent-runner.md",
+      project_id: "agent-workforce",
+      trigger: { scheduler: "external", invoked_by: "api", cron: "cron(15 3 ? * * *)" },
+      config,
+    });
+
+    const bad = await call(
+      makeCreateEvent(validBody({ bindings: [binding({ cycle_cap: "3", bogus: true })] })),
+    );
+    expect(bad.status).toBe(422);
+    const rules = bad.json.violations.map((v: { rule: string }) => v.rule);
+    expect(rules).toContain("S9-config-type");
+    expect(rules).toContain("S9-config-additional");
+    expect(rows.get(key("AGENT#tessa", "META"))).toBeUndefined();
+
+    const good = await call(
+      makeCreateEvent(
+        validBody({ bindings: [binding({ cycle_cap: 3, sign_off_persona: "tessa" })] }),
+      ),
+    );
+    expect(good.status).toBe(201);
+  });
+
   it("rejects a missing required field 422 and writes nothing", async () => {
     const body = validBody();
     delete body.system_prompt;

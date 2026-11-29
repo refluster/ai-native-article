@@ -252,6 +252,49 @@ describe("PATCH /agents/{slug} — identity writes (ADR-0007)", () => {
     );
   });
 
+  it("enforces the skill's config_schema through the handler (S9-config-*)", async () => {
+    // N1 (#920): prove the PATCH route feeds the SKILL row's config_schema to
+    // the validator — removing the wiring must fail this test.
+    rows.set(key("SKILL#feed-post", "META"), {
+      pk: "SKILL#feed-post",
+      sk: "META",
+      name: "feed-post",
+      owners: ["sora"],
+      config_schema: {
+        properties: { cycle_cap: { type: "number" }, sign_off_persona: { type: "string" } },
+        additionalProperties: false,
+      },
+    });
+    seedAgent("sora");
+    const binding = (config: Record<string, unknown>) => ({
+      skill: "feed-post",
+      executor: "claude-code-routine",
+      routine_spec: "workforce/docs/routines/agent-runner.md",
+      project_id: "agent-workforce",
+      trigger: { scheduler: "external", invoked_by: "api", cron: "cron(15 3 ? * * *)" },
+      config,
+    });
+
+    const bad = await call(
+      makeEvent("PATCH", "PATCH /agents/{slug}", "sora", {
+        bindings: [binding({ cycle_cap: "3", bogus: true })],
+      }),
+    );
+    expect(bad.status).toBe(422);
+    const rules = bad.json.violations.map((v: { rule: string }) => v.rule);
+    expect(rules).toContain("S9-config-type");
+    expect(rules).toContain("S9-config-additional");
+    expect(rows.get(key("AGENT#sora", "META"))!.bindings).toEqual([]);
+    expect(auditRows("sora")).toHaveLength(0);
+
+    const good = await call(
+      makeEvent("PATCH", "PATCH /agents/{slug}", "sora", {
+        bindings: [binding({ cycle_cap: 3, sign_off_persona: "sora" })],
+      }),
+    );
+    expect(good.status).toBe(200);
+  });
+
   it("enforces the W-3 aggregate budget cap across other live agents", async () => {
     seedAgent("sora");
     // Fixtures anchor to W3_BUDGET_CAP_USD: other live agents sum to (cap - 60),
