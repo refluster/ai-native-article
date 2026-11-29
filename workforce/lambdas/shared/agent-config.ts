@@ -392,15 +392,19 @@ export function validateConfigSchema(
   for (const [key, prop] of Object.entries(schema.properties ?? {})) {
     if (!(key in config)) continue;
     const val = config[key];
-    if (prop.enum !== undefined) {
-      if (!prop.enum.some((e) => e === val)) {
-        v(
-          "S9-config-enum",
-          `config.${key} must be one of [${prop.enum.map(String).join(", ")}], got ${JSON.stringify(val)}`,
-        );
-      }
-    } else if (prop.type !== undefined) {
-      const actual = Array.isArray(val) ? "array" : typeof val;
+    // `enum` and `type` are independent constraints: a property that declares
+    // both must satisfy both (J15 rejects declaring both, so a conforming
+    // schema never reaches here with both; this stays correct regardless).
+    if (prop.enum !== undefined && !prop.enum.some((e) => e === val)) {
+      v(
+        "S9-config-enum",
+        `config.${key} must be one of [${prop.enum.map(String).join(", ")}], got ${JSON.stringify(val)}`,
+      );
+    }
+    if (prop.type !== undefined) {
+      // `null` is its own kind: typeof null === "object" would let a null
+      // satisfy `type: "object"`.
+      const actual = val === null ? "null" : Array.isArray(val) ? "array" : typeof val;
       if (actual !== prop.type) {
         v("S9-config-type", `config.${key} must be of type "${prop.type}", got "${actual}"`);
       }

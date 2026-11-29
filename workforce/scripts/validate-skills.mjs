@@ -232,7 +232,11 @@ for (const name of skillDirs) {
     if (typeof meta.config_schema !== "object" || Array.isArray(meta.config_schema)) {
       v("J15-config-schema-shape", metaJson, "config_schema must be an object");
     } else {
-      if ("required" in meta.config_schema && !Array.isArray(meta.config_schema.required)) {
+      if (
+        "required" in meta.config_schema &&
+        (!Array.isArray(meta.config_schema.required) ||
+          meta.config_schema.required.some((k) => typeof k !== "string"))
+      ) {
         v("J15-config-schema-required", metaJson, "config_schema.required must be an array of strings");
       }
       if ("properties" in meta.config_schema && (typeof meta.config_schema.properties !== "object" || Array.isArray(meta.config_schema.properties))) {
@@ -246,6 +250,14 @@ for (const name of skillDirs) {
         for (const [propKey, propDef] of Object.entries(meta.config_schema.properties)) {
           if (typeof propDef !== "object" || propDef === null || Array.isArray(propDef)) {
             v("J15-config-schema-prop", metaJson, `config_schema.properties.${propKey} must be an object`);
+          } else if ("type" in propDef && "enum" in propDef) {
+            v(
+              "J15-config-schema-type-enum",
+              metaJson,
+              `config_schema.properties.${propKey} declares both "type" and "enum"; use one`,
+            );
+          } else if ("enum" in propDef && !Array.isArray(propDef.enum)) {
+            v("J15-config-schema-enum", metaJson, `config_schema.properties.${propKey}.enum must be an array`);
           } else if ("type" in propDef && !ALLOWED_PROP_TYPES.has(propDef.type)) {
             v(
               "J15-config-schema-prop-type",

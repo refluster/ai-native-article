@@ -3,7 +3,11 @@
 // (workforce/scripts/validate-agent-json.mjs) plus the blast-radius
 // guards, so each rule gets a direct accept/reject pair here.
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import type { ConfigSchema } from "./skill.js";
 import {
   validateAgentCreate,
   validateBudgetOverride,
@@ -13,6 +17,8 @@ import {
   W3_BUDGET_CAP_USD,
   type IdentityPatchContext,
 } from "./agent-config.js";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const ctx = (over: Partial<IdentityPatchContext> = {}): IdentityPatchContext => ({
   otherAgentsEffectiveBudgetUsd: 0,
@@ -368,7 +374,7 @@ describe("validateIdentityCoherence — S19 role ↔ prompt header title (ML-014
 });
 
 describe("validateConfigSchema — FU-018 per-skill config schema validation", () => {
-  const schema = (over: Record<string, unknown> = {}) => ({
+  const schema = (over: Partial<ConfigSchema> = {}): ConfigSchema => ({
     required: ["lens_name"],
     properties: {
       lens_name: { type: "string" },
@@ -525,5 +531,57 @@ describe("validateIdentityPatch — budget is advisory (ADR-0037)", () => {
   it("still holds the aggregate W-3 ceiling on the roster (that one is a ceiling, not a per-agent figure)", () => {
     const c = ctx({ otherAgentsEffectiveBudgetUsd: W3_BUDGET_CAP_USD - 10 });
     expect(rules({ budget_monthly_usd_default: 11 }, c)).toContain("W3-cap");
+  });
+});
+
+// PR #920 review findings A1/A2 — the shipped pr-autopilot schema must accept
+// the live binding configs, and `type` / `enum` / `null` must be checked on
+// their own terms.
+describe("validateConfigSchema — remediation fixtures (#920 A1/A2)", () => {
+  const prAutopilotSchema = (
+    JSON.parse(
+      readFileSync(join(__dirname, "../../skills/pr-autopilot/meta.json"), "utf8"),
+    ) as { config_schema: ConfigSchema }
+  ).config_schema;
+
+  // Shapes copied from the live GET /agents/nadia bindings (29 Nov 2026): the
+  // keys and JSON types, with the long prose values shortened.
+  const liveBinding0 = {
+    cycle_cap: 3,
+    nomination_rules: [{ nominate: ["dario"], rationale: "r" }],
+    sign_off_persona: "nadia",
+    skip_list_default: ["x"],
+    skip_list_rationale: "r",
+  };
+  const liveBinding2 = { ...liveBinding0, max_prs_per_tick: 5 };
+
+  it("accepts nadia's live pr-autopilot configs", () => {
+    expect(validateConfigSchema(prAutopilotSchema, liveBinding0, "bindings[0]")).toEqual([]);
+    expect(validateConfigSchema(prAutopilotSchema, liveBinding2, "bindings[2]")).toEqual([]);
+  });
+
+  it("rejects a key the shipped schema does not declare", () => {
+    const v = validateConfigSchema(prAutopilotSchema, { ...liveBinding2, self_check_lens: "x" }, "bindings[2]");
+    expect(v.map((x) => x.rule)).toEqual(["S9-config-additional"]);
+  });
+
+  it("rejects nomination_rules given as an object (the live type is array)", () => {
+    const v = validateConfigSchema(prAutopilotSchema, { ...liveBinding2, nomination_rules: {} }, "bindings[2]");
+    expect(v.map((x) => x.rule)).toEqual(["S9-config-type"]);
+  });
+
+  it("checks type and enum independently when a property declares both", () => {
+    const s: ConfigSchema = { properties: { mode: { type: "string", enum: [1, "a"] } } };
+    // 1 is in the enum but is not a string; "b" is a string but not in the enum.
+    expect(validateConfigSchema(s, { mode: 1 }, "f").map((x) => x.rule)).toEqual(["S9-config-type"]);
+    expect(validateConfigSchema(s, { mode: "b" }, "f").map((x) => x.rule)).toEqual(["S9-config-enum"]);
+    expect(validateConfigSchema(s, { mode: "a" }, "f")).toEqual([]);
+  });
+
+  it("treats null as its own kind, not as an object", () => {
+    const s: ConfigSchema = { properties: { rules: { type: "object" } } };
+    const v = validateConfigSchema(s, { rules: null }, "f");
+    expect(v.map((x) => x.rule)).toEqual(["S9-config-type"]);
+    expect(v[0]?.msg).toContain('got "null"');
   });
 });
