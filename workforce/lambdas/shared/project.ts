@@ -197,7 +197,7 @@ export interface ArtifactRef {
  *                                    ledger rather than silently dropped
  *                                    (Epic-010 Story 3 / #92 AC 3).
  */
-export type ExecStatus = "ok" | "throw" | "skipped" | "failed_artefact_redaction";
+export type ExecStatus = "ok" | "throw" | "skipped" | "failed_artefact_redaction" | "dispatched";
 
 /**
  * Where the LLM call that produced this execution ran. Per R-N1

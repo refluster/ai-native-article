@@ -2454,6 +2454,27 @@ Resources:
       AlarmActions:
         - !Ref WfAlarmTopic
 
+  # FU-031 class B: orphan dispatches — dispatched breadcrumb rows with no
+  # matching fulfillment row (CCR session died before writing its engagement).
+  WfAuditOrphanDispatchesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub wf-audit-orphan-dispatches-alarm-${Stage}
+      AlarmDescription: !Sub Audit found dispatched EXEC rows with no matching engagement in wf-table-${Stage} (FU-031 class B).
+      Namespace: Workforce/Audit
+      MetricName: WfAuditOrphanDispatches
+      Dimensions:
+        - Name: Stage
+          Value: !Ref Stage
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref WfAlarmTopic
+
   # --- Memory compactor Lambda (Epic-012 Story 2) ---------------------------
   # Nightly sweep that folds each agent's accumulated run chunks into a
   # rolling long-term-memory summary. One summariser LLM call per compacting

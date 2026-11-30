@@ -122,15 +122,24 @@ describe("handler() batch-error loop", () => {
   });
 
   // Catches: dispatched[] leaking the new per-item `project` field into the
-  // tick result on the success path.
-  it("keeps dispatched[] entries to slug/binding_idx/skill on success", async () => {
+  // tick result on the success path; and that FU-031 class B breadcrumb is
+  // written exactly once per successfully fired item.
+  it("keeps dispatched[] entries to slug/binding_idx/skill on success, writes one dispatched breadcrumb", async () => {
     m.scanPrefix.mockResolvedValueOnce({ items: [agent("alice", "proj-a")], cursor: undefined });
     m.fireCcrRoutine.mockResolvedValueOnce({ session_id: "s", session_url: "u" });
 
     const result = await handler({}, {} as never);
 
     expect(result.dispatched).toEqual([{ slug: "alice", binding_idx: 0, skill: "feed-post" }]);
-    expect(m.appendExecution).not.toHaveBeenCalled();
+    // FU-031 class B: one dispatched breadcrumb row per fired item.
+    expect(m.appendExecution).toHaveBeenCalledTimes(1);
+    expect(m.appendExecution.mock.calls[0]![0]).toMatchObject({
+      project_id: "proj-a",
+      agent_slug: "alice",
+      skill_name: "feed-post",
+      status: "dispatched",
+      used_credential_types: [],
+    });
   });
 });
 
