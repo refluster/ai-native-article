@@ -106,6 +106,7 @@ async function seedOne(
     version: meta.version,
     status: meta.status,
     deliverable: meta.deliverable,
+    config_schema: meta.config_schema,
     cost_class: meta.cost_class,
     owners: meta.owners,
     improvement_agent: meta.improvement_agent,
@@ -136,6 +137,7 @@ async function seedOne(
         description,
         body,
         deliverable: meta.deliverable,
+        config_schema: meta.config_schema,
       };
       const synced: SkillMetaRow = {
         ...existing,
@@ -161,10 +163,16 @@ async function seedOne(
     // git version not newer: keep ADR-0008's deliverable-only reconciliation.
     // `deliverable` is git-authoritative (PATCH /skills rejects it), so the
     // seed is the correct master writing its own field even without a bump.
-    if (JSON.stringify(existing.deliverable) !== JSON.stringify(meta.deliverable)) {
+    // `config_schema` is git-authoritative on the same terms (no PATCH path
+    // writes it), so a schema edit without a version bump must reach the row too.
+    if (
+      JSON.stringify(existing.deliverable) !== JSON.stringify(meta.deliverable) ||
+      JSON.stringify(existing.config_schema) !== JSON.stringify(meta.config_schema)
+    ) {
       await putItem({
         ...existing,
         deliverable: meta.deliverable,
+        config_schema: meta.config_schema,
         updated_at: new Date().toISOString(),
       });
       return "updated";

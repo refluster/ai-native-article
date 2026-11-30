@@ -45,7 +45,7 @@ const META_REQUIRED = [
   "improvement_agent",
   "created_at",
 ];
-const META_OPTIONAL = ["deliverable", "requires", "archetype", "display_name", "recall_k", "commons"];
+const META_OPTIONAL = ["deliverable", "requires", "archetype", "display_name", "recall_k", "commons", "config_schema"];
 const STATUSES = new Set(["active", "stale", "deprecated", "archived"]);
 // Named skill archetypes (固有名詞). A skill MAY declare one; when it does,
 // the C-* rules below enforce that archetype's structural shape so a
@@ -223,6 +223,51 @@ for (const name of skillDirs) {
     // and a rule ID is the string an operator greps when CI goes red — two
     // unrelated concerns under one ID makes it ambiguous forever (sana S1).
     v("J14-commons", metaJson, `commons must be a boolean (got ${typeof meta.commons})`);
+  }
+  // FU-018: config_schema is optional. When present, do a lightweight shape
+  // check — the full semantic enforcement is at write time (agent-config.ts
+  // S9-config-* rules). We validate the META structure here so a typo in the
+  // schema itself turns CI red rather than silently producing a no-op schema.
+  if ("config_schema" in meta && meta.config_schema !== undefined && meta.config_schema !== null) {
+    if (typeof meta.config_schema !== "object" || Array.isArray(meta.config_schema)) {
+      v("J15-config-schema-shape", metaJson, "config_schema must be an object");
+    } else {
+      if (
+        "required" in meta.config_schema &&
+        (!Array.isArray(meta.config_schema.required) ||
+          meta.config_schema.required.some((k) => typeof k !== "string"))
+      ) {
+        v("J15-config-schema-required", metaJson, "config_schema.required must be an array of strings");
+      }
+      if ("properties" in meta.config_schema && (typeof meta.config_schema.properties !== "object" || Array.isArray(meta.config_schema.properties))) {
+        v("J15-config-schema-properties", metaJson, "config_schema.properties must be an object");
+      }
+      if ("additionalProperties" in meta.config_schema && typeof meta.config_schema.additionalProperties !== "boolean") {
+        v("J15-config-schema-additional", metaJson, "config_schema.additionalProperties must be a boolean");
+      }
+      const ALLOWED_PROP_TYPES = new Set(["string", "number", "boolean", "array", "object"]);
+      if (typeof meta.config_schema.properties === "object" && !Array.isArray(meta.config_schema.properties)) {
+        for (const [propKey, propDef] of Object.entries(meta.config_schema.properties)) {
+          if (typeof propDef !== "object" || propDef === null || Array.isArray(propDef)) {
+            v("J15-config-schema-prop", metaJson, `config_schema.properties.${propKey} must be an object`);
+          } else if ("type" in propDef && "enum" in propDef) {
+            v(
+              "J15-config-schema-type-enum",
+              metaJson,
+              `config_schema.properties.${propKey} declares both "type" and "enum"; use one`,
+            );
+          } else if ("enum" in propDef && !Array.isArray(propDef.enum)) {
+            v("J15-config-schema-enum", metaJson, `config_schema.properties.${propKey}.enum must be an array`);
+          } else if ("type" in propDef && !ALLOWED_PROP_TYPES.has(propDef.type)) {
+            v(
+              "J15-config-schema-prop-type",
+              metaJson,
+              `config_schema.properties.${propKey}.type "${propDef.type}" not in {${[...ALLOWED_PROP_TYPES].join(", ")}}`,
+            );
+          }
+        }
+      }
+    }
   }
   if (!STATUSES.has(meta.status)) {
     v("J4-status", metaJson, `status "${meta.status}" not in {active, stale, deprecated, archived}`);

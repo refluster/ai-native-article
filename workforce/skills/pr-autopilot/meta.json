@@ -1,6 +1,6 @@
 {
   "name": "pr-autopilot",
-  "version": "0.38.0",
+  "version": "0.39.0",
   "status": "active",
   "cost_class": "medium",
   "owners": [
@@ -16,5 +16,18 @@
   "deliverable": {
     "type": "external-pr-merge",
     "publish_notion": false
+  },
+  "config_schema": {
+    "properties": {
+      "cycle_cap": { "type": "number" },
+      "max_prs_per_tick": { "type": "number" },
+      "nomination_rules": { "type": "array" },
+      "sign_off_persona": { "type": "string" },
+      "skip_list_default": { "type": "array" },
+      "skip_list_rationale": { "type": "string" },
+      "lens_name": { "type": "string" },
+      "model_override": { "type": "string" }
+    },
+    "additionalProperties": false
   }
 }

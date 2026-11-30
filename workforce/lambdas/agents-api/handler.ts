@@ -990,9 +990,9 @@ async function patchAgent(
     : 0;
 
   if (identityKeys.length > 0) {
-    const { skillOwners, skillStatus } = await buildSkillLookups(patch.bindings);
+    const { skillOwners, skillStatus, skillConfigSchema } = await buildSkillLookups(patch.bindings);
     violations.push(
-      ...validateIdentityPatch(patch, { otherAgentsEffectiveBudgetUsd, skillOwners, skillStatus }),
+      ...validateIdentityPatch(patch, { otherAgentsEffectiveBudgetUsd, skillOwners, skillStatus, skillConfigSchema }),
     );
     // S19 (ML-014): role and the prompt's header title are two copies of one
     // fact — when either is written, they must agree on the EFFECTIVE row.
@@ -1066,11 +1066,12 @@ async function createAgent(
 
   const slug = typeof parsed.slug === "string" ? parsed.slug : "";
   const otherAgentsEffectiveBudgetUsd = await sumOtherEffectiveBudgets(slug);
-  const { skillOwners, skillStatus } = await buildSkillLookups(parsed.bindings);
+  const { skillOwners, skillStatus, skillConfigSchema } = await buildSkillLookups(parsed.bindings);
   const violations = validateAgentCreate(parsed, {
     otherAgentsEffectiveBudgetUsd,
     skillOwners,
     skillStatus,
+    skillConfigSchema,
   });
   if (violations.length > 0) {
     return reply(422, { error: "config_validation_failed", violations });
@@ -1161,9 +1162,14 @@ async function buildSkillLookups(
 ): Promise<{
   skillOwners: (name: string) => readonly string[] | undefined;
   skillStatus: (name: string) => string | undefined;
+  skillConfigSchema: (name: string) => import("../shared/skill.js").ConfigSchema | undefined;
 }> {
   const owners = new Map<string, readonly string[] | undefined>();
   const status = new Map<string, string | undefined>();
+  const configSchemas = new Map<
+    string,
+    import("../shared/skill.js").ConfigSchema | undefined
+  >();
   if (Array.isArray(bindings)) {
     const names = [
       ...new Set(
@@ -1177,10 +1183,15 @@ async function buildSkillLookups(
         const row = await getItem<SkillMetaRow>(skillPk(name), "META");
         owners.set(name, row ? (row.owners ?? []) : undefined);
         status.set(name, row?.status);
+        configSchemas.set(name, row?.config_schema);
       }),
     );
   }
-  return { skillOwners: (name) => owners.get(name), skillStatus: (name) => status.get(name) };
+  return {
+    skillOwners: (name) => owners.get(name),
+    skillStatus: (name) => status.get(name),
+    skillConfigSchema: (name) => configSchemas.get(name),
+  };
 }
 
 async function listAgentAuditRoute(

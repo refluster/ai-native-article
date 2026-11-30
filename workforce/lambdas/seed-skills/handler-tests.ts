@@ -44,7 +44,7 @@ let root: string;
 
 function writeSkill(
   name: string,
-  opts: { version: string; description?: string; body: string; deliverable?: unknown },
+  opts: { version: string; description?: string; body: string; deliverable?: unknown; config_schema?: unknown },
 ): void {
   const dir = join(root, name);
   mkdirSync(dir, { recursive: true });
@@ -59,6 +59,7 @@ function writeSkill(
     created_at: "2026-06-01",
     deliverable: opts.deliverable ?? { type: "article", publish_notion: false },
     requires: ["notion.integration_token"],
+    ...(opts.config_schema !== undefined ? { config_schema: opts.config_schema } : {}),
   };
   writeFileSync(join(dir, "meta.json"), JSON.stringify(meta, null, 2));
   const desc = opts.description ?? `desc for ${name}`;
@@ -183,5 +184,30 @@ describe("wf-seed-skills — version-gated seed (ADR-0018)", () => {
     // deliverable reconciled, but the live body is untouched (no version bump).
     expect((metaRow("delta")!.deliverable as { publish_notion: boolean }).publish_notion).toBe(true);
     expect(metaRow("delta")!.body).toBe("# delta\n\nLIVE body");
+  });
+
+  it("reconciles config_schema from git even without a version bump (#920 A3)", async () => {
+    writeSkill("epsilon", {
+      version: "0.1.0",
+      body: "# epsilon\n\nbody",
+      config_schema: { properties: { a: { type: "string" } } },
+    });
+    await handler();
+    metaRow("epsilon")!.body = "# epsilon\n\nLIVE body";
+    // Same version, but the git-authoritative schema gained a key.
+    writeSkill("epsilon", {
+      version: "0.1.0",
+      body: "# epsilon\n\nbody",
+      config_schema: { properties: { a: { type: "string" }, b: { type: "number" } } },
+    });
+    const res = await handler();
+    expect(res.upserts).toEqual([{ name: "epsilon", action: "updated" }]);
+    expect(metaRow("epsilon")!.config_schema).toEqual({
+      properties: { a: { type: "string" }, b: { type: "number" } },
+    });
+    // The live body is untouched (no version bump).
+    expect(metaRow("epsilon")!.body).toBe("# epsilon\n\nLIVE body");
+    // And an unchanged re-seed is a noop again.
+    expect((await handler()).upserts).toEqual([{ name: "epsilon", action: "noop" }]);
   });
 });

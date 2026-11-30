@@ -25,6 +25,7 @@
 // context (aggregate budgets, skill ownership) via IdentityPatchContext.
 
 import type { AgentBinding, AgentIdentity } from "./agent.js";
+import type { ConfigSchema } from "./skill.js";
 
 export interface ConfigViolation {
   rule: string;
@@ -129,6 +130,11 @@ export interface IdentityPatchContext {
    *  is a soft delete; history stays, new wiring stops). Callers that
    *  don't resolve status (older tests) skip the check. */
   skillStatus?: (name: string) => string | undefined;
+  /** Optional lookup: skill name → config JSON Schema (FU-018). When supplied
+   *  and the skill has a schema, every binding that carries a `config` block is
+   *  validated against it at write time. Callers that don't resolve schemas
+   *  (older tests) skip the check. */
+  skillConfigSchema?: (name: string) => ConfigSchema | undefined;
 }
 
 export function validateIdentityPatch(
@@ -355,6 +361,68 @@ function budgetCeiling(
 }
 
 /**
+ * Validate a binding `config` block against the skill's declared ConfigSchema
+ * (FU-018). Pure function — the caller supplies the schema from DDB.
+ *
+ * Rules enforced:
+ *   S9-config-required  — a key listed in `required` is absent.
+ *   S9-config-type      — a property in `properties` is the wrong type.
+ *   S9-config-enum      — a property with `enum` holds an unlisted value.
+ *   S9-config-additional — a key not in `properties` when
+ *                          `additionalProperties: false`.
+ *
+ * Any key absent from `config` but absent from `required` is not an error
+ * (optional by default). The function is a no-op when `config` is undefined or
+ * when the skill has no schema.
+ */
+export function validateConfigSchema(
+  schema: ConfigSchema,
+  config: Readonly<Record<string, unknown>>,
+  field: string,
+): ConfigViolation[] {
+  const out: ConfigViolation[] = [];
+  const v = (rule: string, msg: string) => out.push({ rule, field, msg });
+
+  for (const key of schema.required ?? []) {
+    if (!(key in config)) {
+      v("S9-config-required", `config must include "${key}" (required by skill schema)`);
+    }
+  }
+
+  for (const [key, prop] of Object.entries(schema.properties ?? {})) {
+    if (!(key in config)) continue;
+    const val = config[key];
+    // `enum` and `type` are independent constraints: a property that declares
+    // both must satisfy both (J15 rejects declaring both, so a conforming
+    // schema never reaches here with both; this stays correct regardless).
+    if (prop.enum !== undefined && !prop.enum.some((e) => e === val)) {
+      v(
+        "S9-config-enum",
+        `config.${key} must be one of [${prop.enum.map(String).join(", ")}], got ${JSON.stringify(val)}`,
+      );
+    }
+    if (prop.type !== undefined) {
+      // `null` is its own kind: typeof null === "object" would let a null
+      // satisfy `type: "object"`.
+      const actual = val === null ? "null" : Array.isArray(val) ? "array" : typeof val;
+      if (actual !== prop.type) {
+        v("S9-config-type", `config.${key} must be of type "${prop.type}", got "${actual}"`);
+      }
+    }
+  }
+
+  if (schema.additionalProperties === false && schema.properties !== undefined) {
+    for (const key of Object.keys(config)) {
+      if (!(key in schema.properties)) {
+        v("S9-config-additional", `config.${key} is not allowed (additionalProperties: false in skill schema)`);
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
  * One (skill, project) per agent — a cross-binding invariant, so it lives here
  * rather than inside the per-binding validator.
  *
@@ -433,6 +501,27 @@ function validateBinding(
     v("R8-binding-skill-exists", `skill "${b.skill}" has no SKILL#${b.skill} row`);
   } else if (ctx.skillStatus?.(b.skill) === "archived") {
     v("R8-binding-skill-archived", `skill "${b.skill}" is archived — unarchive it (PATCH status) before binding (ADR-0017)`);
+  }
+
+  // FU-018: config schema validation. Run before structural checks so a
+  // malformed config is caught early. Skip silently if the skill has no schema
+  // or the binding carries no config (both are valid — schemas are opt-in).
+  if (
+    typeof b.config === "object" &&
+    b.config !== null &&
+    !Array.isArray(b.config) &&
+    typeof b.skill === "string"
+  ) {
+    const schema = ctx.skillConfigSchema?.(b.skill);
+    if (schema) {
+      out.push(
+        ...validateConfigSchema(
+          schema,
+          b.config as Readonly<Record<string, unknown>>,
+          `bindings[${i}]`,
+        ),
+      );
+    }
   }
 
   if (!ALLOWED_EXECUTORS.has(b.executor as string)) {

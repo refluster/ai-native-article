@@ -11,6 +11,24 @@
 // SKILL.md is documentation for human + Claude-Code readers; the CCR
 // routine injects the body into the task context at runtime.
 
+/** Minimal JSON Schema subset for validating binding `config` shapes (FU-018).
+ *  Supported keywords: required, properties (type or enum per property),
+ *  additionalProperties. The write-time validator (agent-config.ts) uses this
+ *  to enforce config shape at PATCH / POST time. Absent → config contents are
+ *  unchecked (current default). Store in meta.json:config_schema; the seed
+ *  Lambda syncs it into the SKILL# DDB row on a version bump. */
+export interface ConfigSchemaProperty {
+  type?: "string" | "number" | "boolean" | "array" | "object";
+  enum?: unknown[];
+}
+
+export interface ConfigSchema {
+  required?: string[];
+  properties?: Record<string, ConfigSchemaProperty>;
+  /** When false, any key not listed in `properties` is a violation. */
+  additionalProperties?: boolean;
+}
+
 export type DeliverableType =
   | "article"
   | "plan"
@@ -110,6 +128,13 @@ export interface SkillMeta {
    *  the recall packet entirely. Validated by scripts/validate-skills.mjs +
    *  scripts/schemas/skill-meta.schema.json. */
   recall_k?: number;
+  /** FU-018: optional JSON Schema for the binding `config` block. When
+   *  present, the write-time validator (agent-config.ts) checks every binding
+   *  that targets this skill has a conforming config. See ConfigSchema above
+   *  for the supported subset. Absent → config contents are unchecked (safe
+   *  default; skill owners add schemas incrementally). Stored in DDB by the
+   *  seed Lambda alongside `deliverable`; synced on a version bump. */
+  config_schema?: ConfigSchema;
 }
 
 export interface LoadedSkill {
