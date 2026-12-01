@@ -112,6 +112,7 @@ function seedExec(opts: {
   project_id: string;
   agent_slug: string;
   skill_name?: string;
+  skill_version?: string;
   status?: string;
   started_at?: string;
   artifact_ref?: Record<string, unknown>;
@@ -122,6 +123,7 @@ function seedExec(opts: {
     project_id: opts.project_id,
     agent_slug: opts.agent_slug,
     ...(opts.skill_name !== undefined ? { skill_name: opts.skill_name } : {}),
+    ...(opts.skill_version !== undefined ? { skill_version: opts.skill_version } : {}),
     status: opts.status ?? "ok",
     started_at: opts.started_at ?? recent(),
     ...(opts.artifact_ref !== undefined ? { artifact_ref: opts.artifact_ref } : {}),
@@ -411,10 +413,77 @@ describe("audit handler — orphan dispatches (FU-031 class B)", () => {
       agent_slug: "ren",
       skill_name: "feed-post",
       status: "ok",
+      started_at: recent(60),
       artifact_ref: { uri: "s3://...", summary: "done", size_bytes: 10 },
     });
     const res = await handler();
     expect(res.counts.orphan_dispatch).toBe(0);
+  });
+
+  it("does NOT treat an earlier fulfilment as answering a later dispatch", async () => {
+    seedExec({ ulid: "01EARLY_OK", project_id: "self/ren", agent_slug: "ren", skill_name: "feed-post", status: "ok",
+      started_at: recent(8 * 60), artifact_ref: { uri: "s3://x", summary: "done", size_bytes: 10 } });
+    seedExec({ ulid: "01LATER_DISPATCH", project_id: "self/ren", agent_slug: "ren", skill_name: "feed-post",
+      status: "dispatched", started_at: staleDispatch() });
+    const res = await handler();
+    expect(res.counts.orphan_dispatch).toBe(1);
+  });
+
+  it("does NOT match a fulfilment from a different project", async () => {
+    seedExec({ ulid: "01D", project_id: "proj-a", agent_slug: "ren", skill_name: "feed-post", status: "dispatched",
+      started_at: staleDispatch() });
+    seedExec({ ulid: "01F_OTHER", project_id: "proj-b", agent_slug: "ren", skill_name: "feed-post", status: "ok",
+      started_at: recent(60), artifact_ref: { uri: "s3://x", summary: "done", size_bytes: 10 } });
+    const res = await handler();
+    expect(res.counts.orphan_dispatch).toBe(1);
+  });
+
+  it("does NOT count an orchestrator-written dispatch-failure throw as a fulfilment", async () => {
+    seedExec({ ulid: "01D", project_id: "self/ren", agent_slug: "ren", skill_name: "feed-post", status: "dispatched",
+      started_at: staleDispatch() });
+    seedExec({ ulid: "01ORCH_THROW", project_id: "self/ren", agent_slug: "ren", skill_name: "feed-post",
+      status: "throw", skill_version: "unknown", started_at: recent(60) });
+    const res = await handler();
+    expect(res.counts.orphan_dispatch).toBe(1);
+  });
+
+  it("counts a session-written throw (real skill_version) as a fulfilment", async () => {
+    seedExec({ ulid: "01D", project_id: "self/ren", agent_slug: "ren", skill_name: "feed-post", status: "dispatched",
+      started_at: staleDispatch() });
+    seedExec({ ulid: "01SESSION_THROW", project_id: "self/ren", agent_slug: "ren", skill_name: "feed-post",
+      status: "throw", skill_version: "0.6.1", started_at: recent(60) });
+    const res = await handler();
+    expect(res.counts.orphan_dispatch).toBe(0);
+  });
+
+  it("two dispatches answered by one fulfilment leave one orphan", async () => {
+    seedExec({ ulid: "01D1", project_id: "self/ren", agent_slug: "ren", skill_name: "feed-post", status: "dispatched",
+      started_at: recent(10 * 60) });
+    seedExec({ ulid: "01D2", project_id: "self/ren", agent_slug: "ren", skill_name: "feed-post", status: "dispatched",
+      started_at: recent(6 * 60) });
+    seedExec({ ulid: "01F", project_id: "self/ren", agent_slug: "ren", skill_name: "feed-post", status: "ok",
+      started_at: recent(60), artifact_ref: { uri: "s3://x", summary: "done", size_bytes: 10 } });
+    const res = await handler();
+    expect(res.counts.orphan_dispatch).toBe(1);
+  });
+
+  it("flags a dispatch exactly at the 4h boundary but not one just inside it", async () => {
+    seedExec({ ulid: "01INSIDE", project_id: "self/a", agent_slug: "a", skill_name: "s", status: "dispatched",
+      started_at: recent(4 * 60 - 5) });
+    seedExec({ ulid: "01OUTSIDE", project_id: "self/b", agent_slug: "b", skill_name: "s", status: "dispatched",
+      started_at: recent(4 * 60 + 5) });
+    const res = await handler();
+    expect(res.counts.orphan_dispatch).toBe(1);
+    expect(res.findings[0]).toMatchObject({ sk: "EXEC#01OUTSIDE" });
+  });
+
+  it("still sees a 26h-old orphan dispatch (scan reaches window + stale hours)", async () => {
+    seedExec({ ulid: "01OLD", project_id: "self/ren", agent_slug: "ren", skill_name: "feed-post", status: "dispatched",
+      started_at: recent(26 * 60) });
+    const res = await handler();
+    expect(res.counts.orphan_dispatch).toBe(1);
+    // ...but the older-than-24h row is not run through the 24h-window signals.
+    expect(res.counts.malformed_exec).toBe(0);
   });
 
   it("emits WfAuditOrphanDispatches metric with the correct count", async () => {

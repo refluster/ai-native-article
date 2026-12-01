@@ -517,6 +517,11 @@ function mapExecStatus(s: ExecStatus): "ok" | "throw" | "dlq" {
   return s === "throw" || s === "failed_artefact_redaction" ? "throw" : "ok";
 }
 
+/** Drop "dispatched" breadcrumb rows (FU-031 class B) from run aggregates. */
+function excludeDispatched<T extends { status: ExecStatus }>(rows: T[]): T[] {
+  return rows.filter((r) => r.status !== "dispatched");
+}
+
 /** Wall-clock run duration in seconds. Guards malformed / clock-skewed
  *  rows (missing or ended<started) to 0 rather than emitting a negative. */
 function execDurationSeconds(r: ExecutionRow): number {
@@ -602,7 +607,10 @@ async function listStats(
     // Legacy rows written before the write-path ISO guard may carry a
     // non-timestamp started_at; it would sort above every real run and be
     // reported as last_run_at. Drop (and log) them instead (W-4).
-    const rows = dropInvalidStartedAt(rawRows, slug, "stats");
+    // FU-031 class B: a "dispatched" breadcrumb is a fire marker, not a run —
+    // it must not count as a run, heat, duration, recent run or last-run
+    // status (an orphan would otherwise read as `last_run_status: ok`).
+    const rows = excludeDispatched(dropInvalidStartedAt(rawRows, slug, "stats"));
     // Don't depend on the caller's ordering for the "last run" pick — sort
     // newest-first explicitly (the live path already does, but the unit
     // mock doesn't, and the cost is trivial).
@@ -863,14 +871,16 @@ async function computePublicSummary(now: Date): Promise<PublicSummary> {
     if (meta.archived) continue;
     agentsTotal += 1;
     const slug = meta.slug;
-    const rows = dropInvalidStartedAt(
-      await listExecutions({
-        agent_slug: slug,
-        from: queryFromIso,
-        limit: STATS_PER_AGENT_EXEC_LIMIT,
-      }),
-      slug,
-      "public-summary",
+    const rows = excludeDispatched(
+      dropInvalidStartedAt(
+        await listExecutions({
+          agent_slug: slug,
+          from: queryFromIso,
+          limit: STATS_PER_AGENT_EXEC_LIMIT,
+        }),
+        slug,
+        "public-summary",
+      ),
     );
 
     for (const r of rows) {
@@ -2319,7 +2329,7 @@ async function listAgentExecutions(
     Math.max(parseInt(qs.limit ?? `${PAGE_SIZE_DEFAULT}`, 10) || PAGE_SIZE_DEFAULT, 1),
     PAGE_SIZE_MAX,
   );
-  const status = qs.status as "ok" | "throw" | "skipped" | "failed_artefact_redaction" | undefined;
+  const status = qs.status as "ok" | "throw" | "skipped" | "failed_artefact_redaction" | "dispatched" | undefined;
   const rows = await listExecutions({
     agent_slug: slug,
     from: qs.from,

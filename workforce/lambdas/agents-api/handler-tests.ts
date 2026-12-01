@@ -2164,6 +2164,29 @@ describe("GET /stats (listStats)", () => {
     expect(body.totals).not.toHaveProperty("cost_updated_at");
   });
 
+  // FU-031 class B (review A1): a "dispatched" breadcrumb is not a run.
+  it("ignores dispatched breadcrumb rows in runs, duration, last status and recent runs", async () => {
+    seedAgent("maya");
+    seedExec("maya", { ulid: "01A", startedAt: todayAt(1), durationS: 100, deliverable: true });
+    seedExec("maya", { ulid: "01Z", startedAt: todayAt(9), durationS: 0, status: "dispatched" });
+
+    const body = bodyOf(await handler(evt("GET /stats"))) as StatsBody;
+    expect(body.agents.maya!.runs_this_month).toBe(1);
+    expect(body.agents.maya!.avg_duration_s).toBe(100);
+    expect(body.agents.maya!.last_run_status).toBe("ok");
+    expect(body.totals.runs_this_month).toBe(1);
+    expect(body.activity.by_slug.maya![29]).toBe(1);
+    expect(body.recent_runs).toHaveLength(1);
+  });
+
+  it("does not let a newest dispatched row mask a throwing last run", async () => {
+    seedAgent("ren");
+    seedExec("ren", { ulid: "01C", startedAt: todayAt(2), durationS: 50, status: "throw" });
+    seedExec("ren", { ulid: "01Z", startedAt: todayAt(9), status: "dispatched" });
+    const body = bodyOf(await handler(evt("GET /stats"))) as StatsBody;
+    expect(body.agents.ren!.last_run_status).toBe("throw");
+  });
+
   it("rolls up status mirroring deriveStatus (throwing > paused; archived counts none)", async () => {
     seedAgent("maya"); // running
     seedAgent("ren"); // throwing (last run throws)

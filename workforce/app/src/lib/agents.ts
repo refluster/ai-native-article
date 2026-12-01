@@ -327,7 +327,7 @@ export interface AgentExecution {
   skill_version: string
   started_at: string
   ended_at: string
-  status: 'ok' | 'throw' | 'skipped' | 'failed_artefact_redaction'
+  status: 'ok' | 'throw' | 'skipped' | 'failed_artefact_redaction' | 'dispatched'
   used_credential_types?: string[]
   /** Free-text business summary of the engagement (top-level, distinct from
    *  artifact_ref.summary). Preferred over artifact_ref.summary for display;

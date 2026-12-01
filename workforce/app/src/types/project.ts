@@ -17,7 +17,7 @@ export type ProjectStatus = 'active' | 'archived';
 // case where the redaction guard blocked an artefact write — the
 // execution row still lands, but the artefact is intentionally absent.
 // StatusBadge in components/StatusBadge.tsx renders each value.
-export type ExecStatus = 'ok' | 'throw' | 'skipped' | 'failed_artefact_redaction';
+export type ExecStatus = 'ok' | 'throw' | 'skipped' | 'failed_artefact_redaction' | 'dispatched';
 
 /** Shape of one row in `GET /projects`. */
 export interface ProjectSummary {

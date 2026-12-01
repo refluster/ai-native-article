@@ -18,6 +18,7 @@ const m = vi.hoisted(() => ({
   fireCcrRoutine: vi.fn(),
   appendExecution: vi.fn(),
   getCredential: vi.fn(),
+  recordEstimatedSpend: vi.fn(),
 }));
 
 vi.mock("../shared/ddb.js", async (orig) => ({
@@ -45,7 +46,7 @@ vi.mock("../shared/budget.js", () => ({
   getMonthSpend: async () => ({ total_usd: 0 }),
   recordCapReached: async () => false,
   wouldBreachBudget: () => false,
-  recordEstimatedSpend: async () => undefined,
+  recordEstimatedSpend: m.recordEstimatedSpend,
 }));
 vi.mock("../shared/cron-match.js", () => ({ matchesNow: () => true }));
 
@@ -76,6 +77,7 @@ beforeEach(() => {
   m.queryBySkPrefix.mockResolvedValue([]);
   m.getCredential.mockResolvedValue({ token: "x" });
   m.appendExecution.mockResolvedValue(undefined);
+  m.recordEstimatedSpend.mockResolvedValue(undefined);
   m.releaseDispatchSlot.mockResolvedValue(undefined);
   m.claimDispatchSlot.mockImplementation(async () => ({ claimed: true, claimed_at: "2026-11-03T00:00:00.000Z" }));
 });
@@ -140,6 +142,22 @@ describe("handler() batch-error loop", () => {
       status: "dispatched",
       used_credential_types: [],
     });
+  });
+
+  // FU-031 class B (review A5): the cost-ledger charge for a fired batch must
+  // not be gated on the breadcrumb writes.
+  it("charges the cost ledger before writing breadcrumbs, even if a breadcrumb write never settles", async () => {
+    m.scanPrefix.mockResolvedValueOnce({ items: [agent("alice", "proj-a")], cursor: undefined });
+    m.fireCcrRoutine.mockResolvedValueOnce({ session_id: "s", session_url: "u" });
+    m.appendExecution.mockImplementation(() => new Promise(() => {})); // hangs forever
+
+    void handler({}, {} as never); // intentionally not awaited: the write hangs
+    await vi.waitFor(() => expect(m.appendExecution).toHaveBeenCalledTimes(1));
+
+    expect(m.recordEstimatedSpend).toHaveBeenCalledTimes(1);
+    expect(m.recordEstimatedSpend.mock.invocationCallOrder[0]!).toBeLessThan(
+      m.appendExecution.mock.invocationCallOrder[0]!,
+    );
   });
 });
 

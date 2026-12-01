@@ -299,7 +299,7 @@ components:
         skill_version: { type: string }
         started_at: { type: string }
         ended_at: { type: string }
-        status: { type: string, enum: [ok, throw, skipped, failed_artefact_redaction] }
+        status: { type: string, enum: [ok, throw, skipped, failed_artefact_redaction, dispatched] }
         used_credential_types: { type: array, items: { type: string } }
         inputs_hash: { type: string }
         artifact_ref: { allOf: [{ $ref: '#/components/schemas/ArtifactRef' }], nullable: true }
@@ -323,7 +323,7 @@ components:
         skill_version: { type: string, description: semver, example: 0.1.0 }
         started_at: { type: string, format: date-time, description: ISO-8601; when the work began (client clock). }
         ended_at: { type: string, format: date-time }
-        status: { type: string, enum: [ok, throw, skipped, failed_artefact_redaction] }
+        status: { type: string, enum: [ok, throw, skipped, failed_artefact_redaction, dispatched] }
         summary: { type: string, maxLength: 512, description: 'Free-text business summary of the engagement — what the unit of work accomplished. This is what the portfolio / RUNS·DELIVERABLES UI shows; set it even on an artifact-less engagement (e.g. a pr-review). Over-512 is sliced; blank/non-string is dropped. Distinct from artifact.summary.' }
         artifact: { allOf: [{ $ref: '#/components/schemas/ArtifactRef' }], description: 'Optional reference to a produced FILE deliverable. OMIT on a skip / no-file engagement. All five sub-fields are required when present (else 400 invalid_artifact).' }
         engagement_id: { type: string, description: 'ULID-shaped; server-generates one when omitted. Append-only — there is no PATCH, so re-posting the same id is NOT an update (it writes a duplicate row).' }

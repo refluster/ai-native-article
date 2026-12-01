@@ -351,16 +351,6 @@ export async function handler(_event: unknown, _context: Context): Promise<Orche
     try {
       const fired = await fireCcrRoutine(routineId, { tasks: slot.tasks });
       for (const item of slot.items) dispatched.push({ slug: item.slug, binding_idx: item.binding_idx, skill: item.skill });
-      // FU-031 class B: breadcrumb EXEC row per dispatched item so the
-      // daily audit can detect CCR sessions that die before writing.
-      for (const item of slot.items) {
-        await writeDispatchFiredRow({
-          slug: item.slug,
-          skill: item.skill,
-          declaredProject: item.project,
-          startedAt: tickedAt,
-        });
-      }
       // #661: charge the modelled cost only for fires that actually happened.
       // Best-effort — a ledger write failure must not turn a successful batch
       // into a reported failure, but it must be loud, because an unrecorded
@@ -377,6 +367,21 @@ export async function handler(_event: unknown, _context: Context): Promise<Orche
           }));
         }
       }
+      // FU-031 class B: breadcrumb EXEC row per dispatched item so the
+      // daily audit can detect CCR sessions that die before writing. Written
+      // AFTER the cost charge (a fire that happened is charged first) and
+      // concurrently; writeDispatchFiredRow never throws, so a slow or failing
+      // breadcrumb write can neither skip the cost ledger nor fail the batch.
+      await Promise.all(
+        slot.items.map((item) =>
+          writeDispatchFiredRow({
+            slug: item.slug,
+            skill: item.skill,
+            declaredProject: item.project,
+            startedAt: tickedAt,
+          }),
+        ),
+      );
       console.log(JSON.stringify({
         event: "ccr-batch-fired",
         routine_id: routineId,

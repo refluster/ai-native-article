@@ -106,6 +106,7 @@ interface ExecRow {
   project_id?: string;
   agent_slug?: string;
   skill_name?: string;
+  skill_version?: string;
   status?: string;
   started_at?: string;
   artifact_ref?: {
@@ -141,7 +142,17 @@ export async function handler(): Promise<AuditResult> {
   // Pull every EXEC row in the window via a filtered Scan.
   // At hobby scale this is bounded; at >10k EXEC rows/day, promote
   // to a GSI3 keyed on started_at. Out of scope today.
-  const execRows = await scanWindowed<ExecRow>("EXEC#", cutoffIso, "started_at");
+  // The scan reaches back WINDOW_HOURS + DISPATCH_STALE_HOURS so a dispatch
+  // that turns stale (>= DISPATCH_STALE_HOURS old) late in the previous
+  // window is still seen once by the daily audit instead of ageing out
+  // unseen (FU-031 class B). Signals 1 and 2 stay on the plain 24h window.
+  const scanCutoffIso = new Date(
+    cutoff.getTime() - DISPATCH_STALE_HOURS * 3600_000,
+  ).toISOString();
+  const scannedRows = await scanWindowed<ExecRow>("EXEC#", scanCutoffIso, "started_at");
+  const execRows = scannedRows.filter(
+    (r) => !r.started_at || r.started_at >= cutoffIso,
+  );
 
   const findings: AuditFinding[] = [];
 
@@ -188,32 +199,48 @@ export async function handler(): Promise<AuditResult> {
   }
 
   // Signal 3: orphan dispatched rows — breadcrumbs written by the
-  // orchestrator on a successful CCR fire (FU-031 class B) that have no
-  // matching fulfillment row (ok/throw/skipped) for the same agent+skill
-  // in the scan window. A breadcrumb older than DISPATCH_STALE_HOURS
-  // without a match means the CCR session died before writing its
-  // engagement. Best-effort: if the same agent ran the same skill twice
-  // and one succeeded, both dispatch rows are considered fulfilled.
+  // orchestrator on a successful CCR fire (FU-031 class B). A dispatch is
+  // fulfilled by one later row for the same agent + skill + project_id with
+  // started_at >= the dispatch's, status ok/skipped/throw. Orchestrator-
+  // written dispatch-failure throws (skill_version "unknown") are not
+  // fulfilments: they are the orchestrator's own rows, not a session's.
+  // Matching is one-to-one (earliest dispatch takes the earliest fulfilment),
+  // so two dispatches with a single fulfilment leave one orphan. A dispatch
+  // at least DISPATCH_STALE_HOURS old with no fulfilment means the CCR
+  // session died before writing its engagement.
   const staleCutoff = new Date(Date.now() - DISPATCH_STALE_HOURS * 3600_000).toISOString();
-  const fulfilledKeys = new Set<string>();
-  for (const exec of execRows) {
-    if (!exec.status || exec.status === "dispatched") continue;
-    if (exec.agent_slug && exec.skill_name) {
-      fulfilledKeys.add(`${exec.agent_slug}|${exec.skill_name}`);
-    }
+  const dispatchKey = (r: ExecRow) =>
+    `${r.agent_slug ?? ""}|${r.skill_name ?? ""}|${r.project_id ?? ""}`;
+  const fulfilments = new Map<string, string[]>();
+  for (const exec of scannedRows) {
+    if (!exec.status || exec.status === "dispatched" || !exec.started_at) continue;
+    if (exec.status === "throw" && exec.skill_version === "unknown") continue;
+    if (!exec.agent_slug || !exec.skill_name || !exec.project_id) continue;
+    const k = dispatchKey(exec);
+    const list = fulfilments.get(k) ?? [];
+    list.push(exec.started_at);
+    fulfilments.set(k, list);
   }
-  for (const exec of execRows) {
-    if (exec.status !== "dispatched") continue;
-    if (!exec.started_at || exec.started_at >= staleCutoff) continue;
-    const matchKey = `${exec.agent_slug ?? ""}|${exec.skill_name ?? ""}`;
-    if (!exec.agent_slug || !exec.skill_name || !fulfilledKeys.has(matchKey)) {
-      findings.push({
-        signal: "orphan_dispatch",
-        pk: exec.pk,
-        sk: exec.sk,
-        reason: `dispatched row older than ${DISPATCH_STALE_HOURS}h with no fulfillment for ${matchKey}`,
-      });
+  for (const list of fulfilments.values()) list.sort();
+  const dispatches = scannedRows
+    .filter((r) => r.status === "dispatched" && r.started_at)
+    .sort((a, b) => (a.started_at as string).localeCompare(b.started_at as string));
+  for (const exec of dispatches) {
+    const startedAt = exec.started_at as string;
+    const matchKey = dispatchKey(exec);
+    const list = fulfilments.get(matchKey);
+    const idx = list ? list.findIndex((t) => t >= startedAt) : -1;
+    if (exec.agent_slug && exec.skill_name && exec.project_id && list && idx >= 0) {
+      list.splice(idx, 1); // consumed: one fulfilment answers one dispatch
+      continue;
     }
+    if (startedAt >= staleCutoff) continue; // still within a healthy session
+    findings.push({
+      signal: "orphan_dispatch",
+      pk: exec.pk,
+      sk: exec.sk,
+      reason: `dispatched row older than ${DISPATCH_STALE_HOURS}h with no fulfillment for ${matchKey}`,
+    });
   }
 
   const counts = {
