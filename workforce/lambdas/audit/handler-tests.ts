@@ -467,7 +467,7 @@ describe("audit handler — orphan dispatches (FU-031 class B)", () => {
     expect(res.counts.orphan_dispatch).toBe(1);
   });
 
-  it("flags a dispatch exactly at the 4h boundary but not one just inside it", async () => {
+  it("flags a dispatch 5 minutes past the 4h line but not one 5 minutes inside it", async () => {
     seedExec({ ulid: "01INSIDE", project_id: "self/a", agent_slug: "a", skill_name: "s", status: "dispatched",
       started_at: recent(4 * 60 - 5) });
     seedExec({ ulid: "01OUTSIDE", project_id: "self/b", agent_slug: "b", skill_name: "s", status: "dispatched",

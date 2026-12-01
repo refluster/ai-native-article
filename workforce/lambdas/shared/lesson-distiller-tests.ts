@@ -37,6 +37,11 @@ describe("lesson distiller (pure)", () => {
     expect(selectSourceRows(rows).map((r) => r.status)).toEqual(["throw", "ok"]);
     expect(selectSourceRows(rows, 1)).toHaveLength(1);
   });
+  it("drops dispatched breadcrumbs from the source rows (B2)", () => {
+    const withCrumb = [row("C", "dispatched", "2026-10-06T02:00:00Z"), ...rows];
+    expect(selectSourceRows(withCrumb).map((r) => r.status)).toEqual(["throw", "ok"]);
+    expect(selectSourceRows(withCrumb, 3)).toHaveLength(2);
+  });
   it("accepts a well-formed candidate", () => {
     const v = validateCandidate(good, allowedScopesFor(rows), refRowsFor(rows));
     expect(v.ok).toBe(true);

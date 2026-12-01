@@ -60,7 +60,10 @@ export function execRef(row: Pick<ExecLedgerRow, "pk" | "sk">): string {
  *  rest by recency, capped. */
 export function selectSourceRows(rows: ExecLedgerRow[], max = MAX_SOURCE_ROWS): ExecLedgerRow[] {
   const rank = (r: ExecLedgerRow) => (r.status === "throw" || r.status === "failed_artefact_redaction" ? 0 : 1);
-  return [...rows]
+  // `dispatched` rows are orchestrator breadcrumbs (FU-031 class B), not runs:
+  // they carry no outcome to learn from and must not spend the capped page.
+  return rows
+    .filter((r) => r.status !== "dispatched")
     .sort((a, b) => rank(a) - rank(b) || b.started_at.localeCompare(a.started_at))
     .slice(0, max);
 }

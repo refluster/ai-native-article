@@ -1273,6 +1273,7 @@ async function listProjectAuditRoute(
 // stored (stale) fields rather than failing the whole `GET /skills` list,
 // matching the endpoint's pre-existing resilience (a scan-then-read shape
 // where one bad row was never able to take down the list).
+const SKILL_ACTIVITY_LATEST_PROBE = 20; // page for the latest non-breadcrumb row
 const SKILL_ACTIVITY_EXEC_LIMIT = 1000; // generous ceiling, mirrors STATS_PER_AGENT_EXEC_LIMIT
 
 async function computeSkillActivity(
@@ -1281,16 +1282,23 @@ async function computeSkillActivity(
   try {
     const now = new Date();
     const monthStartIso = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
-    const [latest, thisMonth] = await Promise.all([
-      // Newest-first (listExecutions' contract) with limit:1 — DDB applies
-      // `Limit` before returning, so this is a bounded single-item read even
-      // when the skill has thousands of historical EXEC rows.
-      listExecutions({ skill_name: name, limit: 1 }),
+    const [latestPage, thisMonthRaw] = await Promise.all([
+      // Newest-first (listExecutions' contract) with a small bounded page —
+      // DDB applies `Limit` before returning, so this stays a cheap read even
+      // when the skill has thousands of historical EXEC rows. It is a page,
+      // not a single row, because `dispatched` breadcrumbs (FU-031 class B)
+      // sit at the head of the ledger and are not invocations: a `limit: 1`
+      // read would return the breadcrumb and report it as the last invocation.
+      listExecutions({ skill_name: name, limit: SKILL_ACTIVITY_LATEST_PROBE }),
       listExecutions({ skill_name: name, from: monthStartIso, limit: SKILL_ACTIVITY_EXEC_LIMIT }),
     ]);
+    const thisMonth = excludeDispatched(thisMonthRaw);
+    // Fall back to the month window when every row in the probe page is a
+    // breadcrumb (e.g. a burst of fires with no engagement yet).
+    const latest = excludeDispatched(latestPage)[0] ?? thisMonth[0];
     return {
       invocations_this_month: thisMonth.length,
-      last_invoked_at: latest[0]?.started_at,
+      last_invoked_at: latest?.started_at,
     };
   } catch (err) {
     console.error(`computeSkillActivity(${name}): EXEC ledger read failed, degrading to stored fields`, err);

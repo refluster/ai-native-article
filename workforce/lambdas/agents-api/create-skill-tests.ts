@@ -450,6 +450,27 @@ describe("invocations_this_month / last_invoked_at — computed from the EXEC le
     expect(alive.last_invoked_at).toBe(monthStartIso);
   });
 
+  // FU-031 class B (PR #923 finding B1): a "dispatched" breadcrumb is the
+  // orchestrator's fire record, not an invocation. A newest-first row that is
+  // a breadcrumb must neither bump the month count nor become last_invoked_at.
+  it("a newest dispatched breadcrumb leaves invocations_this_month and last_invoked_at unchanged (B1)", async () => {
+    const crumbAt = new Date(Date.parse(monthStartIso) + 60_000).toISOString();
+    execFixtures.push({
+      pk: "PROJECT#p",
+      sk: "EXEC#03Z",
+      project_id: "p",
+      agent_slug: "grace",
+      skill_name: "alive",
+      skill_version: "unknown",
+      started_at: crumbAt,
+      ended_at: crumbAt,
+      status: "dispatched",
+    });
+    const { json } = await call(makeEvent("GET /skills/{name}", { name: "alive" }));
+    expect(json.invocations_this_month).toBe(1);
+    expect(json.last_invoked_at).toBe(monthStartIso);
+  });
+
   it("a skill with zero EXEC rows still reads 0 / undefined, not stale data", async () => {
     seedSkill("untouched");
     const { json } = await call(makeEvent("GET /skills/{name}", { name: "untouched" }));
