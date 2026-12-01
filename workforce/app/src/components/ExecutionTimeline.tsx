@@ -21,6 +21,7 @@ const DOT: Record<string, string> = {
   throw: 'bg-wf-throwing',
   skipped: 'bg-wf-archived',
   failed_artefact_redaction: 'bg-wf-throwing',
+  dispatched: 'bg-wf-archived',
 };
 
 const SUMMARY_CAP = 180;

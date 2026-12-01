@@ -367,6 +367,21 @@ export async function handler(_event: unknown, _context: Context): Promise<Orche
           }));
         }
       }
+      // FU-031 class B: breadcrumb EXEC row per dispatched item so the
+      // daily audit can detect CCR sessions that die before writing. Written
+      // AFTER the cost charge (a fire that happened is charged first) and
+      // concurrently; writeDispatchFiredRow never throws, so a slow or failing
+      // breadcrumb write can neither skip the cost ledger nor fail the batch.
+      await Promise.all(
+        slot.items.map((item) =>
+          writeDispatchFiredRow({
+            slug: item.slug,
+            skill: item.skill,
+            declaredProject: item.project,
+            startedAt: tickedAt,
+          }),
+        ),
+      );
       console.log(JSON.stringify({
         event: "ccr-batch-fired",
         routine_id: routineId,
@@ -464,6 +479,42 @@ export async function writeDispatchThrowRow(args: {
   } catch (ledgerErr) {
     console.error(JSON.stringify({
       event: args.ledgerFailureEvent,
+      slug: args.slug,
+      skill: args.skill,
+      reason: ledgerErr instanceof Error ? ledgerErr.message : String(ledgerErr),
+    }));
+  }
+}
+
+/**
+ * FU-031 class B: best-effort EXEC "dispatched" breadcrumb written
+ * immediately after a successful CCR fire. The audit reconciles these
+ * against later "ok/throw/skipped" rows; a stale unmatched breadcrumb
+ * is an orphan dispatch (CCR session died before writing its engagement).
+ * Never throws — same contract as writeDispatchThrowRow.
+ */
+export async function writeDispatchFiredRow(args: {
+  slug: string;
+  skill: string;
+  declaredProject: string | undefined;
+  startedAt: string;
+}): Promise<void> {
+  const declared = args.declaredProject !== "-" ? args.declaredProject : undefined;
+  try {
+    await appendExecution({
+      project_id: ccrPrepErrorProjectId(args.slug, declared),
+      agent_slug: args.slug,
+      exec_ulid: newUlid(),
+      skill_name: args.skill,
+      skill_version: "unknown",
+      started_at: args.startedAt,
+      ended_at: args.startedAt,
+      status: "dispatched",
+      used_credential_types: [],
+    });
+  } catch (ledgerErr) {
+    console.error(JSON.stringify({
+      event: "dispatch-fired-ledger-write-failed",
       slug: args.slug,
       skill: args.skill,
       reason: ledgerErr instanceof Error ? ledgerErr.message : String(ledgerErr),

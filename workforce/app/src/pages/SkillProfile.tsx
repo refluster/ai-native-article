@@ -588,7 +588,7 @@ function SkillExecutionsPanel({ name }: { name: string }) {
             aria-label="filter by status"
           >
             <option value="">ALL STATUS</option>
-            {['ok', 'throw', 'skipped', 'failed_artefact_redaction'].map((st) => (
+            {['ok', 'throw', 'skipped', 'failed_artefact_redaction', 'dispatched'].map((st) => (
               <option key={st} value={st}>
                 {st}
               </option>

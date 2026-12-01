@@ -18,6 +18,7 @@ const m = vi.hoisted(() => ({
   fireCcrRoutine: vi.fn(),
   appendExecution: vi.fn(),
   getCredential: vi.fn(),
+  recordEstimatedSpend: vi.fn(),
 }));
 
 vi.mock("../shared/ddb.js", async (orig) => ({
@@ -45,7 +46,7 @@ vi.mock("../shared/budget.js", () => ({
   getMonthSpend: async () => ({ total_usd: 0 }),
   recordCapReached: async () => false,
   wouldBreachBudget: () => false,
-  recordEstimatedSpend: async () => undefined,
+  recordEstimatedSpend: m.recordEstimatedSpend,
 }));
 vi.mock("../shared/cron-match.js", () => ({ matchesNow: () => true }));
 
@@ -76,6 +77,7 @@ beforeEach(() => {
   m.queryBySkPrefix.mockResolvedValue([]);
   m.getCredential.mockResolvedValue({ token: "x" });
   m.appendExecution.mockResolvedValue(undefined);
+  m.recordEstimatedSpend.mockResolvedValue(undefined);
   m.releaseDispatchSlot.mockResolvedValue(undefined);
   m.claimDispatchSlot.mockImplementation(async () => ({ claimed: true, claimed_at: "2026-11-03T00:00:00.000Z" }));
 });
@@ -122,15 +124,40 @@ describe("handler() batch-error loop", () => {
   });
 
   // Catches: dispatched[] leaking the new per-item `project` field into the
-  // tick result on the success path.
-  it("keeps dispatched[] entries to slug/binding_idx/skill on success", async () => {
+  // tick result on the success path; and that FU-031 class B breadcrumb is
+  // written exactly once per successfully fired item.
+  it("keeps dispatched[] entries to slug/binding_idx/skill on success, writes one dispatched breadcrumb", async () => {
     m.scanPrefix.mockResolvedValueOnce({ items: [agent("alice", "proj-a")], cursor: undefined });
     m.fireCcrRoutine.mockResolvedValueOnce({ session_id: "s", session_url: "u" });
 
     const result = await handler({}, {} as never);
 
     expect(result.dispatched).toEqual([{ slug: "alice", binding_idx: 0, skill: "feed-post" }]);
-    expect(m.appendExecution).not.toHaveBeenCalled();
+    // FU-031 class B: one dispatched breadcrumb row per fired item.
+    expect(m.appendExecution).toHaveBeenCalledTimes(1);
+    expect(m.appendExecution.mock.calls[0]![0]).toMatchObject({
+      project_id: "proj-a",
+      agent_slug: "alice",
+      skill_name: "feed-post",
+      status: "dispatched",
+      used_credential_types: [],
+    });
+  });
+
+  // FU-031 class B (review A5): the cost-ledger charge for a fired batch must
+  // not be gated on the breadcrumb writes.
+  it("charges the cost ledger before writing breadcrumbs, even if a breadcrumb write never settles", async () => {
+    m.scanPrefix.mockResolvedValueOnce({ items: [agent("alice", "proj-a")], cursor: undefined });
+    m.fireCcrRoutine.mockResolvedValueOnce({ session_id: "s", session_url: "u" });
+    m.appendExecution.mockImplementation(() => new Promise(() => {})); // hangs forever
+
+    void handler({}, {} as never); // intentionally not awaited: the write hangs
+    await vi.waitFor(() => expect(m.appendExecution).toHaveBeenCalledTimes(1));
+
+    expect(m.recordEstimatedSpend).toHaveBeenCalledTimes(1);
+    expect(m.recordEstimatedSpend.mock.invocationCallOrder[0]!).toBeLessThan(
+      m.appendExecution.mock.invocationCallOrder[0]!,
+    );
   });
 });
 

@@ -122,7 +122,7 @@ async function seedExec(
     ulid: string;
     skill: string;
     startedAt: string;
-    status?: "ok" | "throw" | "skipped";
+    status?: "ok" | "throw" | "skipped" | "dispatched";
     embedding?: Float32Array;
     embeddingStatus?: "ok" | "pending" | "skipped";
     /** Override the stored embedding model id (Epic-012 Story 4 vintage
@@ -292,6 +292,20 @@ describe("recallStructured", () => {
   it("returns newest-first across both projects ren is a member of", async () => {
     const r = await recall.recallStructured({ caller_agent_slug: "ren" });
     expect(r.map((x) => x.row.sk)).toEqual(["EXEC#01B1", "EXEC#01A2", "EXEC#01A1"]);
+  });
+
+  it("does not return dispatched breadcrumb rows unless that status is asked for (B2)", async () => {
+    await seedExec(alpha, {
+      agent: "ren",
+      ulid: "01Z9",
+      skill: "code-task-brief",
+      startedAt: "2026-05-23T00:00:00.000Z",
+      status: "dispatched",
+    });
+    const r = await recall.recallStructured({ caller_agent_slug: "ren" });
+    expect(r.map((x) => x.row.sk)).toEqual(["EXEC#01B1", "EXEC#01A2", "EXEC#01A1"]);
+    const asked = await recall.recallStructured({ caller_agent_slug: "ren", status: "dispatched" });
+    expect(asked.map((x) => x.row.sk)).toEqual(["EXEC#01Z9"]);
   });
 
   it("project filter narrows to that project's rows", async () => {

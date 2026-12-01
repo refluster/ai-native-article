@@ -6,7 +6,7 @@ export interface ExecLedgerRow {
   agent_slug: string;
   skill_name: string;
   started_at: string;
-  status: "ok" | "throw" | "skipped" | "failed_artefact_redaction";
+  status: "ok" | "throw" | "skipped" | "failed_artefact_redaction" | "dispatched";
   summary?: string;
   error?: string;
 }

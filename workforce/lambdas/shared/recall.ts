@@ -158,6 +158,9 @@ export async function recallStructured(
 
   // Post-filter on project / skill (GSI1 is already partitioned by agent).
   const filtered = rows.filter((r) => {
+    // "dispatched" breadcrumbs (FU-031 class B) are not runs: hide them unless
+    // the caller asks for that status by name.
+    if (r.status === "dispatched" && input.status !== "dispatched") return false;
     if (input.project && r.project_id !== input.project) return false;
     if (input.skill && r.skill_name !== input.skill) return false;
     return true;
@@ -201,6 +204,7 @@ export async function recallSemantic(
   const candidates = rows
     .filter(
       (r) =>
+        r.status !== "dispatched" &&
         r.embedding_status === "ok" &&
         r.embedding_bytes !== undefined &&
         r.embedding_dim !== undefined,

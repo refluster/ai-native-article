@@ -87,6 +87,10 @@ const STAGE = process.env.STAGE ?? "dev";
 // daily execution count.
 const WINDOW_HOURS = 24;
 const SCAN_PAGE_SIZE = 200;
+// A "dispatched" breadcrumb older than this is considered stale: a healthy
+// CCR session completes well under 4 hours, so any unmatched dispatch this
+// old is an orphan (class B of FU-031).
+const DISPATCH_STALE_HOURS = 4;
 
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
   marshallOptions: { removeUndefinedValues: true },
@@ -101,6 +105,8 @@ interface ExecRow {
   sk: string; // EXEC#{ulid}
   project_id?: string;
   agent_slug?: string;
+  skill_name?: string;
+  skill_version?: string;
   status?: string;
   started_at?: string;
   artifact_ref?: {
@@ -111,7 +117,7 @@ interface ExecRow {
 }
 
 export interface AuditFinding {
-  signal: "truncated" | "malformed_exec";
+  signal: "truncated" | "malformed_exec" | "orphan_dispatch";
   pk: string;
   sk: string;
   reason: string;
@@ -124,6 +130,7 @@ export interface AuditResult {
   counts: {
     truncated: number;
     malformed_exec: number;
+    orphan_dispatch: number;
   };
   findings: AuditFinding[];
 }
@@ -135,7 +142,17 @@ export async function handler(): Promise<AuditResult> {
   // Pull every EXEC row in the window via a filtered Scan.
   // At hobby scale this is bounded; at >10k EXEC rows/day, promote
   // to a GSI3 keyed on started_at. Out of scope today.
-  const execRows = await scanWindowed<ExecRow>("EXEC#", cutoffIso, "started_at");
+  // The scan reaches back WINDOW_HOURS + DISPATCH_STALE_HOURS so a dispatch
+  // that turns stale (>= DISPATCH_STALE_HOURS old) late in the previous
+  // window is still seen once by the daily audit instead of ageing out
+  // unseen (FU-031 class B). Signals 1 and 2 stay on the plain 24h window.
+  const scanCutoffIso = new Date(
+    cutoff.getTime() - DISPATCH_STALE_HOURS * 3600_000,
+  ).toISOString();
+  const scannedRows = await scanWindowed<ExecRow>("EXEC#", scanCutoffIso, "started_at");
+  const execRows = scannedRows.filter(
+    (r) => !r.started_at || r.started_at >= cutoffIso,
+  );
 
   const findings: AuditFinding[] = [];
 
@@ -181,9 +198,55 @@ export async function handler(): Promise<AuditResult> {
     }
   }
 
+  // Signal 3: orphan dispatched rows — breadcrumbs written by the
+  // orchestrator on a successful CCR fire (FU-031 class B). A dispatch is
+  // fulfilled by one later row for the same agent + skill + project_id with
+  // started_at >= the dispatch's, status ok/skipped/throw. Orchestrator-
+  // written dispatch-failure throws (skill_version "unknown") are not
+  // fulfilments: they are the orchestrator's own rows, not a session's.
+  // Matching is one-to-one (earliest dispatch takes the earliest fulfilment),
+  // so two dispatches with a single fulfilment leave one orphan. A dispatch
+  // at least DISPATCH_STALE_HOURS old with no fulfilment means the CCR
+  // session died before writing its engagement.
+  const staleCutoff = new Date(Date.now() - DISPATCH_STALE_HOURS * 3600_000).toISOString();
+  const dispatchKey = (r: ExecRow) =>
+    `${r.agent_slug ?? ""}|${r.skill_name ?? ""}|${r.project_id ?? ""}`;
+  const fulfilments = new Map<string, string[]>();
+  for (const exec of scannedRows) {
+    if (!exec.status || exec.status === "dispatched" || !exec.started_at) continue;
+    if (exec.status === "throw" && exec.skill_version === "unknown") continue;
+    if (!exec.agent_slug || !exec.skill_name || !exec.project_id) continue;
+    const k = dispatchKey(exec);
+    const list = fulfilments.get(k) ?? [];
+    list.push(exec.started_at);
+    fulfilments.set(k, list);
+  }
+  for (const list of fulfilments.values()) list.sort();
+  const dispatches = scannedRows
+    .filter((r) => r.status === "dispatched" && r.started_at)
+    .sort((a, b) => (a.started_at as string).localeCompare(b.started_at as string));
+  for (const exec of dispatches) {
+    const startedAt = exec.started_at as string;
+    const matchKey = dispatchKey(exec);
+    const list = fulfilments.get(matchKey);
+    const idx = list ? list.findIndex((t) => t >= startedAt) : -1;
+    if (exec.agent_slug && exec.skill_name && exec.project_id && list && idx >= 0) {
+      list.splice(idx, 1); // consumed: one fulfilment answers one dispatch
+      continue;
+    }
+    if (startedAt >= staleCutoff) continue; // still within a healthy session
+    findings.push({
+      signal: "orphan_dispatch",
+      pk: exec.pk,
+      sk: exec.sk,
+      reason: `dispatched row older than ${DISPATCH_STALE_HOURS}h with no fulfillment for ${matchKey}`,
+    });
+  }
+
   const counts = {
     truncated: countBy(findings, "truncated"),
     malformed_exec: countBy(findings, "malformed_exec"),
+    orphan_dispatch: countBy(findings, "orphan_dispatch"),
   };
 
   const result: AuditResult = {
@@ -248,6 +311,12 @@ async function emitMetrics(counts: AuditResult["counts"]): Promise<void> {
           {
             MetricName: "WfAuditMalformedExecs",
             Value: counts.malformed_exec,
+            Unit: "Count",
+            Dimensions: [{ Name: "Stage", Value: STAGE }],
+          },
+          {
+            MetricName: "WfAuditOrphanDispatches",
+            Value: counts.orphan_dispatch,
             Unit: "Count",
             Dimensions: [{ Name: "Stage", Value: STAGE }],
           },

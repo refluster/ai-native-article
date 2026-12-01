@@ -205,6 +205,16 @@ describe("performance-reducer handler", () => {
     expect(idleRow()!.idle.map((r) => r.slug)).not.toContain("ren");
   });
 
+  it("does not count a dispatched breadcrumb as window output (B2)", async () => {
+    listExecutions.mockImplementation(async (f: { agent_slug: string }) =>
+      f.agent_slug === "ren"
+        ? [{ project_id: "ghost-project", status: "dispatched", skill_name: "x", started_at: new Date().toISOString() }]
+        : [],
+    );
+    await handler();
+    expect(idleRow()!.idle.find((r) => r.slug === "ren")).toMatchObject({ pending: "output" });
+  });
+
   it("still flags a persona whose entire window is commons output", async () => {
     listExecutions.mockImplementation(async (f: { agent_slug: string }) =>
       f.agent_slug === "ren"

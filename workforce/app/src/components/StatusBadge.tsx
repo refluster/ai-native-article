@@ -59,6 +59,7 @@ const STATUS_SPECS: Record<string, StatusSpec> = {
     tone: 'text-wf-throwing',
     surfaceError: true,
   },
+  dispatched: { label: 'dispatched', tone: 'text-wf-archived', surfaceError: false },
 };
 
 const FALLBACK: StatusSpec = {

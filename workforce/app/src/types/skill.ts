@@ -81,7 +81,7 @@ export interface SkillExecution {
   skill_version: string;
   started_at: string;
   ended_at: string;
-  status: 'ok' | 'throw' | 'skipped' | 'failed_artefact_redaction';
+  status: 'ok' | 'throw' | 'skipped' | 'failed_artefact_redaction' | 'dispatched';
   execution_surface?: 'lambda' | 'client' | 'ccr';
   summary?: string;
   artifact_ref?: {
