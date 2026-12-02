@@ -30,6 +30,7 @@ Everything under `workforce/**` is governed by [governance.md](governance.md). T
 | [hires/](hires/) | Hire-round documents — each W-3 cap raise cites one of these |
 | [team/](team/) | Platform charter and experience/skill metrics |
 | [landscape/](landscape/) | External comparisons and market research |
+| [feedback/](feedback/ldc-atic-lighting-design-discussion.md) | Workforce presentations and discussions with other teams; LDC / ATIC lighting-design meeting summary |
 | [design/](design/) | Console design notes (`feed-ui-v1.md`, `research-surface.md` — the public article reader under `/research`, `public-docs.md`, `public-docs-bilingual.md` — the documents' Japanese and English editions and the shared JA / EN switch, `book-reader.md` — the web book reader under `/books` and the book-production gate, `ai-disclosure-v1.md` — proposed reader + podcast AI-disclosure record, #668) and static reference mockups (`refs/`) |
 | [agent-workflow-overview.md](agent-workflow-overview.md) | Plain-language (Japanese) overview of who does what, for non-technical readers |
 
