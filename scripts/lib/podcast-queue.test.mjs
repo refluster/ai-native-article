@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { pickFirstReachable } from "./podcast-queue.mjs";
+import { createSourceProbe, looksLikeEgressFailure, pickFirstReachable, splitSourceUrls } from "./podcast-queue.mjs";
 
 const article = (slug, sourceUrls = `https://${slug}.example/a`) => ({ slug, sourceUrls });
 
@@ -54,6 +54,26 @@ test("picks nothing, and says how many were never examined, when the walk bound 
   assert.equal(r.picked, null);
   assert.deepEqual(r.blocked.map((b) => b.article.slug), ["a", "b"]);
   assert.equal(r.unprobed, 1);
+  assert.equal(r.stoppedBy, "max-candidates");
+});
+
+test("stops at the time budget and reports the rest as not examined", async () => {
+  let t = 0;
+  const probe = async () => {
+    t += 60;
+    return { ok: false, reason: "walled", checked: [{ url: "https://w/x", ok: false, status: 403 }] };
+  };
+  const r = await pickFirstReachable([article("a"), article("b"), article("c"), article("d")], { probe, maxCandidates: 40, budgetMs: 100, now: () => t });
+  assert.equal(r.picked, null);
+  assert.deepEqual(r.blocked.map((b) => b.article.slug), ["a", "b"]);
+  assert.equal(r.unprobed, 2);
+  assert.equal(r.stoppedBy, "budget");
+});
+
+test("a fully walled queue is a complete answer", async () => {
+  const r = await pickFirstReachable([article("a", "https://walled.example/1")], { probe: probeWith(["walled.example"]), maxCandidates: 8 });
+  assert.equal(r.unprobed, 0);
+  assert.equal(r.stoppedBy, "exhausted");
 });
 
 test("a probe that throws blocks that article instead of handing it out or aborting the walk", async () => {
@@ -68,9 +88,67 @@ test("a probe that throws blocks that article instead of handing it out or abort
 
 test("an empty queue picks nothing", async () => {
   const r = await pickFirstReachable([], { probe: probeWith([]), maxCandidates: 8 });
-  assert.deepEqual(r, { picked: null, blocked: [], unprobed: 0 });
+  assert.deepEqual(r, { picked: null, blocked: [], unprobed: 0, stoppedBy: "exhausted" });
 });
 
 test("rejects a walk bound that would examine nothing", async () => {
   await assert.rejects(() => pickFirstReachable([article("a")], { probe: probeWith([]), maxCandidates: 0 }), /positive integer/);
+});
+
+// ── the probe the picker wires in ──────────────────────────────────────────
+
+const extractUrls = (text) => text.match(/https?:\/\/[^\s<>"']+/g) ?? [];
+
+test("splitSourceUrls separates on comma, 、 and whitespace, and de-duplicates", () => {
+  assert.deepEqual(
+    splitSourceUrls("https://a.example/x,https://b.example/y、https://c.example/z https://a.example/x", extractUrls),
+    ["https://a.example/x", "https://b.example/y", "https://c.example/z"],
+  );
+  assert.deepEqual(splitSourceUrls("", extractUrls), []);
+});
+
+test("the probe checks each distinct URL once across articles", async () => {
+  const calls = [];
+  const probe = createSourceProbe({
+    extractUrls,
+    checkUrl: async (url) => {
+      calls.push(url);
+      return { url, ok: !url.includes("walled"), status: url.includes("walled") ? 403 : 200 };
+    },
+  });
+  const first = await probe("https://ok.example/1, https://walled.example/2");
+  const second = await probe("https://walled.example/2, https://ok.example/3");
+  assert.equal(first.ok, false);
+  assert.equal(second.ok, false);
+  assert.deepEqual(first.checked.filter((c) => !c.ok), [{ url: "https://walled.example/2", ok: false, status: 403 }]);
+  assert.deepEqual(calls.sort(), ["https://ok.example/1", "https://ok.example/3", "https://walled.example/2"]);
+});
+
+test("the probe passes only when every URL resolves, and fails a cell with no URL", async () => {
+  const probe = createSourceProbe({ extractUrls, checkUrl: async (url) => ({ url, ok: true, status: 200 }) });
+  assert.equal((await probe("https://a.example/1, https://b.example/2")).ok, true);
+  const none = await probe("see the article");
+  assert.equal(none.ok, false);
+  assert.match(none.reason, /no http\(s\) URL/);
+});
+
+test("a check that rejects fails that URL only, for every article citing it", async () => {
+  const probe = createSourceProbe({
+    extractUrls,
+    checkUrl: async (url) => {
+      if (url.includes("boom")) throw new Error("ECONNRESET");
+      return { url, ok: true, status: 200 };
+    },
+  });
+  assert.equal((await probe("https://boom.example/1")).checked[0].status, "error: ECONNRESET");
+  assert.equal((await probe("https://fine.example/1")).ok, true);
+});
+
+test("looksLikeEgressFailure: true only when no stepped-past source got an HTTP answer", () => {
+  const b = (...statuses) => ({ unreachable: statuses.map((status) => ({ url: "https://x/y", status })) });
+  assert.equal(looksLikeEgressFailure([b("timeout"), b("error: fetch failed", "network-policy-block, …")]), true);
+  assert.equal(looksLikeEgressFailure([b("timeout"), b(403)]), false);
+  assert.equal(looksLikeEgressFailure([b(403), b(429)]), false);
+  assert.equal(looksLikeEgressFailure([]), false);
+  assert.equal(looksLikeEgressFailure([{ unreachable: [] }]), false);
 });
