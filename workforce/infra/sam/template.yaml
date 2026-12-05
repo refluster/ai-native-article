@@ -2960,6 +2960,11 @@ Resources:
               Action: secretsmanager:GetSecretValue
               Resource:
                 - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:wf/projects/agent-workforce/notion.integration_token-*
+      # Every route is AWS_IAM. WfAgentsHttpApi has no DefaultAuthorizer, so an
+      # event without `Auth` is public: these three were, and an unsigned POST
+      # to /podcast/rss answered 200 (found 2026-12-05). The callers already
+      # sign (podcast-publish/*.mjs, SigV4) and the CI role holds
+      # execute-api:Invoke on POST /podcast/*.
       Events:
         Synthesize:
           Type: HttpApi
@@ -2967,18 +2972,24 @@ Resources:
             ApiId: !Ref WfAgentsHttpApi
             Path: /podcast/synthesize
             Method: POST
+            Auth:
+              Authorizer: AWS_IAM
         BuildRss:
           Type: HttpApi
           Properties:
             ApiId: !Ref WfAgentsHttpApi
             Path: /podcast/rss
             Method: POST
+            Auth:
+              Authorizer: AWS_IAM
         Publish:
           Type: HttpApi
           Properties:
             ApiId: !Ref WfAgentsHttpApi
             Path: /podcast/publish
             Method: POST
+            Auth:
+              Authorizer: AWS_IAM
       Tags:
         workforce: !Ref Stage
 
