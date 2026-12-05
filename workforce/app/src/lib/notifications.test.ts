@@ -1,0 +1,238 @@
+// Unit tests for lib/notifications — the wire calls (all SigV4, all
+// fail-loud) and the pure helpers the page and the GlobalNav bell derive
+// their state from.
+//
+// sigv4 is mocked wholesale so these never touch AWS or read Cognito env.
+
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('../lib/sigv4', () => ({
+  signedFetch: vi.fn(),
+}));
+const env = vi.hoisted(() => ({ base: 'https://agents.example/api' }));
+vi.mock('../config/api', () => ({
+  get WORKFORCE_AGENTS_API_BASE() {
+    return env.base;
+  },
+}));
+vi.mock('../config/auth', () => ({
+  SIGV4_IS_CONFIGURED: true,
+}));
+
+import { signedFetch } from '../lib/sigv4';
+import {
+  NOT_CONFIGURED_MESSAGE,
+  NOTIFICATIONS_CHANGED_EVENT,
+  announceNotificationsChanged,
+  appendPage,
+  classifyLink,
+  fetchNotifications,
+  fetchUnreadCount,
+  filterNotifications,
+  formatUnreadBadge,
+  markAllNotificationsRead,
+  markNotificationRead,
+  parseNotificationsPage,
+  relativeTime,
+  withAllRead,
+  withRead,
+  type WorkforceNotification,
+} from './notifications';
+
+const mockedSignedFetch = vi.mocked(signedFetch);
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+}
+
+function n(over: Partial<WorkforceNotification> = {}): WorkforceNotification {
+  return {
+    id: 'n1',
+    created_at: '2026-12-05T10:00:00Z',
+    severity: 'error',
+    source: 'orchestrator',
+    title: 'article-level2 run threw',
+    body: 'W-1 exit 2: body cut off mid-sentence',
+    agent_slug: 'ren',
+    link: null,
+    read_at: null,
+    ...over,
+  };
+}
+
+beforeEach(() => {
+  mockedSignedFetch.mockReset();
+  env.base = 'https://agents.example/api';
+});
+
+describe('fetchNotifications', () => {
+  it('GETs /notifications signed, with limit and cursor', async () => {
+    mockedSignedFetch.mockResolvedValue(jsonResponse({ notifications: [n()], unread: 1, next_cursor: 'c2' }));
+    const page = await fetchNotifications({ limit: 20, cursor: 'c1' });
+    const [url, init] = mockedSignedFetch.mock.calls[0];
+    expect(url).toBe('https://agents.example/api/notifications?limit=20&cursor=c1');
+    expect(init).toMatchObject({ method: 'GET' });
+    expect(page).toEqual({ notifications: [n()], unread: 1, next_cursor: 'c2' });
+  });
+
+  it('defaults to 50 and clamps the limit to 1..100', async () => {
+    mockedSignedFetch.mockImplementation(async () => jsonResponse({ notifications: [], unread: 0, next_cursor: null }));
+    await fetchNotifications();
+    await fetchNotifications({ limit: 500 });
+    await fetchNotifications({ limit: 0 });
+    const urls = mockedSignedFetch.mock.calls.map((c) => String(c[0]));
+    expect(urls).toEqual([
+      'https://agents.example/api/notifications?limit=50',
+      'https://agents.example/api/notifications?limit=100',
+      'https://agents.example/api/notifications?limit=1',
+    ]);
+  });
+
+  it('throws on 404 (route not deployed yet) instead of returning an empty inbox', async () => {
+    mockedSignedFetch.mockResolvedValue(jsonResponse({ message: 'Not Found' }, 404));
+    await expect(fetchNotifications()).rejects.toThrow(/404.*not deployed.*Not Found/);
+  });
+
+  it('throws on a 5xx with the handler detail', async () => {
+    mockedSignedFetch.mockResolvedValue(jsonResponse({ error: 'ddb_error', detail: 'throttled' }, 500));
+    await expect(fetchNotifications()).rejects.toThrow('agents-api GET /notifications → 500 · ddb_error · throttled');
+  });
+
+  it('throws on a malformed body', async () => {
+    mockedSignedFetch.mockResolvedValue(jsonResponse({ items: [] }));
+    await expect(fetchNotifications()).rejects.toThrow(/no `notifications` array/);
+  });
+
+  it('throws without calling the API when the build is not configured', async () => {
+    env.base = '';
+    await expect(fetchNotifications()).rejects.toThrow(NOT_CONFIGURED_MESSAGE);
+    expect(mockedSignedFetch).not.toHaveBeenCalled();
+  });
+
+  it('fetchUnreadCount reads `unread` from a limit=1 page', async () => {
+    mockedSignedFetch.mockResolvedValue(jsonResponse({ notifications: [n()], unread: 12, next_cursor: 'x' }));
+    expect(await fetchUnreadCount()).toBe(12);
+    expect(String(mockedSignedFetch.mock.calls[0][0])).toContain('limit=1');
+  });
+});
+
+describe('parseNotificationsPage', () => {
+  it('accepts the contract and normalises an empty cursor to null', () => {
+    expect(parseNotificationsPage({ notifications: [], unread: 0, next_cursor: '' }).next_cursor).toBeNull();
+    expect(parseNotificationsPage({ notifications: [], unread: 0 }).next_cursor).toBeNull();
+  });
+
+  it('rejects an unknown severity', () => {
+    expect(() =>
+      parseNotificationsPage({ notifications: [{ ...n(), severity: 'fatal' }], unread: 1, next_cursor: null }),
+    ).toThrow(/row 0/);
+  });
+
+  it('rejects a missing or negative unread count', () => {
+    expect(() => parseNotificationsPage({ notifications: [], next_cursor: null })).toThrow(/unread/);
+    expect(() => parseNotificationsPage({ notifications: [], unread: -1, next_cursor: null })).toThrow(/unread/);
+  });
+});
+
+describe('mark read', () => {
+  it('POSTs /notifications/{id}/read with the id encoded', async () => {
+    mockedSignedFetch.mockResolvedValue(jsonResponse({ id: 'a/b', read_at: '2026-12-05T11:00:00Z' }));
+    expect(await markNotificationRead('a/b')).toEqual({ id: 'a/b', read_at: '2026-12-05T11:00:00Z' });
+    const [url, init] = mockedSignedFetch.mock.calls[0];
+    expect(url).toBe('https://agents.example/api/notifications/a%2Fb/read');
+    expect(init).toMatchObject({ method: 'POST' });
+  });
+
+  it('POSTs /notifications/read-all and returns `marked`', async () => {
+    mockedSignedFetch.mockResolvedValue(jsonResponse({ marked: 4 }));
+    expect(await markAllNotificationsRead()).toBe(4);
+    expect(mockedSignedFetch.mock.calls[0][0]).toBe('https://agents.example/api/notifications/read-all');
+  });
+
+  it('throws when a mark-read fails', async () => {
+    mockedSignedFetch.mockResolvedValue(jsonResponse({}, 403));
+    await expect(markNotificationRead('n1')).rejects.toThrow(/403/);
+  });
+});
+
+describe('formatUnreadBadge', () => {
+  it('hides at zero and on nonsense', () => {
+    expect(formatUnreadBadge(0)).toBeNull();
+    expect(formatUnreadBadge(null)).toBeNull();
+    expect(formatUnreadBadge(Number.NaN)).toBeNull();
+    expect(formatUnreadBadge(-3)).toBeNull();
+  });
+  it('shows the count up to 99, then 99+', () => {
+    expect(formatUnreadBadge(1)).toBe('1');
+    expect(formatUnreadBadge(99)).toBe('99');
+    expect(formatUnreadBadge(100)).toBe('99+');
+  });
+});
+
+describe('relativeTime', () => {
+  const now = Date.parse('2026-12-05T12:00:00Z');
+  it('buckets by age', () => {
+    expect(relativeTime('2026-12-05T11:59:50Z', now)).toBe('just now');
+    expect(relativeTime('2026-12-05T11:55:00Z', now)).toBe('5m ago');
+    expect(relativeTime('2026-12-05T09:00:00Z', now)).toBe('3h ago');
+    expect(relativeTime('2026-12-03T12:00:00Z', now)).toBe('2d ago');
+    expect(relativeTime('2026-09-01T12:00:00Z', now)).toBe('Sep 1, 2026');
+  });
+  it('is empty for an unparseable timestamp', () => {
+    expect(relativeTime('x', now)).toBe('');
+  });
+});
+
+describe('list helpers', () => {
+  const list = [
+    n({ id: 'a', severity: 'error' }),
+    n({ id: 'b', severity: 'warning', read_at: '2026-12-05T10:30:00Z' }),
+    n({ id: 'c', severity: 'info' }),
+  ];
+
+  it('filters by severity and unread state', () => {
+    expect(filterNotifications(list, { severity: 'all', unreadOnly: false }).map((x) => x.id)).toEqual(['a', 'b', 'c']);
+    expect(filterNotifications(list, { severity: 'warning', unreadOnly: false }).map((x) => x.id)).toEqual(['b']);
+    expect(filterNotifications(list, { severity: 'all', unreadOnly: true }).map((x) => x.id)).toEqual(['a', 'c']);
+    expect(filterNotifications(list, { severity: 'warning', unreadOnly: true })).toEqual([]);
+  });
+
+  it('appends a page without duplicating ids', () => {
+    expect(appendPage(list, [n({ id: 'c' }), n({ id: 'd' })]).map((x) => x.id)).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('marks one or all rows read without touching already-read ones', () => {
+    const one = withRead(list, 'a', 'T1');
+    expect(one.find((x) => x.id === 'a')?.read_at).toBe('T1');
+    expect(one.find((x) => x.id === 'c')?.read_at).toBeNull();
+    const all = withAllRead(list, 'T2');
+    expect(all.map((x) => x.read_at)).toEqual(['T2', '2026-12-05T10:30:00Z', 'T2']);
+  });
+});
+
+describe('classifyLink', () => {
+  it('routes in-app paths through the router', () => {
+    expect(classifyLink('/agents/ren')).toEqual({ kind: 'internal', to: '/agents/ren' });
+  });
+  it('opens http(s) URLs externally', () => {
+    expect(classifyLink('https://github.com/x/y/actions/runs/1')).toEqual({
+      kind: 'external',
+      href: 'https://github.com/x/y/actions/runs/1',
+    });
+  });
+  it('never makes javascript:, protocol-relative or junk links clickable', () => {
+    expect(classifyLink('javascript:alert(1)').kind).toBe('text');
+    expect(classifyLink('//evil.example/x').kind).toBe('text');
+    expect(classifyLink('see run 42').kind).toBe('text');
+  });
+});
+
+describe('announceNotificationsChanged', () => {
+  it('dispatches the window event the bell listens for', () => {
+    const spy = vi.fn();
+    window.addEventListener(NOTIFICATIONS_CHANGED_EVENT, spy);
+    announceNotificationsChanged();
+    window.removeEventListener(NOTIFICATIONS_CHANGED_EVENT, spy);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+});

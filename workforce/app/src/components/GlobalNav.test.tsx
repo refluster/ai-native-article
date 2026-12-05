@@ -11,7 +11,7 @@
 // destination appears in both surfaces and that the drawer mounts/unmounts.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, cleanup, fireEvent, within, act } from '@testing-library/react'
+import { render, screen, cleanup, fireEvent, within, act, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 
 vi.mock('../lib/agents', () => ({
@@ -21,8 +21,26 @@ vi.mock('../lib/agents', () => ({
 vi.mock('../lib/skills', () => ({
   loadWorkforceSkillManifest: vi.fn().mockResolvedValue({ generated_at: '', skills: [] }),
 }))
+// The bell badge reads the live unread count. Only the network call is
+// mocked; the badge formatting and change event are the real ones.
+vi.mock('../lib/notifications', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../lib/notifications')>()
+  return {
+    ...real,
+    notificationsEnabled: vi.fn(() => true),
+    fetchUnreadCount: vi.fn(),
+  }
+})
 
 import GlobalNav from './GlobalNav'
+import {
+  announceNotificationsChanged,
+  fetchUnreadCount,
+  notificationsEnabled,
+} from '../lib/notifications'
+
+const mockedUnread = vi.mocked(fetchUnreadCount)
+const mockedEnabled = vi.mocked(notificationsEnabled)
 
 /** Every destination the console exposes from the header. */
 const DESTINATIONS = [
@@ -59,6 +77,9 @@ function flushExit() {
 beforeEach(() => {
   document.body.style.overflow = ''
   vi.useFakeTimers({ shouldAdvanceTime: true })
+  mockedEnabled.mockReturnValue(true)
+  mockedUnread.mockReset()
+  mockedUnread.mockResolvedValue(0)
 })
 afterEach(() => {
   vi.useRealTimers()
@@ -168,11 +189,79 @@ describe('GlobalNav', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
-  it('surfaces the notification count on the collapsed hamburger', () => {
+  // ── Unread badge ────────────────────────────────────────────────────
+  // The badge is the live `unread` from GET /notifications. It must never
+  // show an invented number: hidden at 0, hidden when the read fails.
+
+  it('surfaces the live unread count on the bell and the collapsed hamburger', async () => {
+    mockedUnread.mockResolvedValue(3)
     renderNav()
+    const hamburger = screen.getByRole('button', { name: 'Open menu' })
     // The badge has to survive the collapse — otherwise a phone user loses
     // the only unread signal the header carries.
-    expect(within(screen.getByRole('button', { name: 'Open menu' })).getByText('3')).toBeInTheDocument()
+    expect(await within(hamburger).findByText('3')).toBeInTheDocument()
+    const bell = within(screen.getByRole('navigation')).getByText('Notifications').closest('a') as HTMLElement
+    expect(within(bell).getByText('3')).toBeInTheDocument()
+  })
+
+  it('shows the count in the drawer too', async () => {
+    mockedUnread.mockResolvedValue(7)
+    renderNav()
+    await within(screen.getByRole('button', { name: 'Open menu' })).findByText('7')
+    fireEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+    const drawer = screen.getByRole('dialog', { name: 'Menu' })
+    const row = within(drawer).getByText('Notifications').closest('a') as HTMLElement
+    expect(within(row).getByText('7')).toBeInTheDocument()
+  })
+
+  it('caps the display at 99+', async () => {
+    mockedUnread.mockResolvedValue(250)
+    renderNav()
+    expect(
+      await within(screen.getByRole('button', { name: 'Open menu' })).findByText('99+'),
+    ).toBeInTheDocument()
+  })
+
+  it('hides the badge at zero', async () => {
+    mockedUnread.mockResolvedValue(0)
+    renderNav()
+    await waitFor(() => expect(mockedUnread).toHaveBeenCalled())
+    await act(async () => {})
+    expect(within(screen.getByRole('button', { name: 'Open menu' })).queryByText(/\d/)).toBeNull()
+  })
+
+  it('shows no number when the count cannot be fetched', async () => {
+    mockedUnread.mockRejectedValue(new Error('agents-api GET /notifications → 404'))
+    renderNav()
+    await waitFor(() => expect(mockedUnread).toHaveBeenCalled())
+    await act(async () => {})
+    expect(within(screen.getByRole('button', { name: 'Open menu' })).queryByText(/\d/)).toBeNull()
+  })
+
+  it('does not call the API when this build cannot reach it', async () => {
+    mockedEnabled.mockReturnValue(false)
+    renderNav()
+    await act(async () => {})
+    expect(mockedUnread).not.toHaveBeenCalled()
+  })
+
+  it('re-reads the count when the Notifications page marks something read', async () => {
+    mockedUnread.mockResolvedValueOnce(2).mockResolvedValueOnce(1)
+    renderNav()
+    const hamburger = screen.getByRole('button', { name: 'Open menu' })
+    await within(hamburger).findByText('2')
+    act(() => announceNotificationsChanged())
+    expect(await within(hamburger).findByText('1')).toBeInTheDocument()
+    expect(mockedUnread).toHaveBeenCalledTimes(2)
+  })
+
+  it('re-reads the count on navigation', async () => {
+    mockedUnread.mockResolvedValueOnce(4).mockResolvedValueOnce(5)
+    renderNav('/feed')
+    const hamburger = screen.getByRole('button', { name: 'Open menu' })
+    await within(hamburger).findByText('4')
+    fireEvent.click(within(screen.getByRole('navigation')).getByText('Projects'))
+    expect(await within(hamburger).findByText('5')).toBeInTheDocument()
   })
 
   // ── Way out to the public site ──────────────────────────────────────
