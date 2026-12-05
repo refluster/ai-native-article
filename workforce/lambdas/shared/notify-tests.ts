@@ -15,6 +15,8 @@ const GSI1_PAGE = 2;
 let failNextTransact: Error | undefined;
 /** When set, every ddb.send waits this long first (the time-budget test). */
 let ddbDelayMs = 0;
+/** UpdateExpressions applied to dedupe claims' e-mail state, in order. */
+const emailUpdates: string[] = [];
 
 function cancelled(codes: string[]): Error {
   return Object.assign(new Error("Transaction cancelled"), {
@@ -58,12 +60,20 @@ vi.mock("./ddb.js", () => ({
         if (input.Select === "COUNT") return { Count: page.length, LastEvaluatedKey: lek };
         return { Items: page.map((r) => ({ ...r })), LastEvaluatedKey: lek };
       }
-      if (kind === "UpdateCommand" && input.UpdateExpression.includes("email_pending")) {
+      if (kind === "UpdateCommand" && input.UpdateExpression.includes("email_attempt_at")) {
+        emailUpdates.push(input.UpdateExpression);
         const claim = rows.get(k(input.Key.pk, input.Key.sk));
         if (!claim) throw condFailed();
-        if (input.UpdateExpression.startsWith("SET")) claim.email_pending = true;
-        else if (claim.email_pending === true) delete claim.email_pending;
-        else throw condFailed();
+        if (input.UpdateExpression.startsWith("SET")) {
+          // take: email_pending = true AND (no lease OR lease older than :stale)
+          const v = input.ExpressionAttributeValues;
+          const free = claim.email_attempt_at === undefined || claim.email_attempt_at < v[":stale"];
+          if (claim.email_pending !== true || !free) throw condFailed();
+          claim.email_attempt_at = v[":now"];
+        } else {
+          delete claim.email_attempt_at;
+          if (input.UpdateExpression.includes("email_pending")) delete claim.email_pending;
+        }
         return {};
       }
       if (kind === "UpdateCommand") {
@@ -87,9 +97,11 @@ vi.mock("./cw-metric.js", () => ({
 
 const published: Array<{ TopicArn: string; Subject: string; Message: string }> = [];
 let failPublish = false;
+let hangPublish = false;
 vi.mock("@aws-sdk/client-sns", () => ({
   SNSClient: class {
     async send(cmd: { input: any }) {
+      if (hangPublish) return new Promise(() => {}); // a send cut off (Lambda frozen)
       if (failPublish) throw new Error("sns down");
       published.push(cmd.input);
       return {};
@@ -119,8 +131,10 @@ beforeEach(() => {
   published.length = 0;
   metrics.length = 0;
   failPublish = false;
+  hangPublish = false;
   failNextTransact = undefined;
   ddbDelayMs = 0;
+  emailUpdates.length = 0;
   process.env.ALARM_TOPIC_ARN = "arn:aws:sns:us-west-2:1:wf-alarm-topic-test";
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(console, "log").mockImplementation(() => {});
@@ -146,31 +160,67 @@ describe("notify", () => {
     expect(await n.notify(base({ dedupe_key: "run-failed:rhys:other" }), day1)).toMatchObject({ status: "created" });
   });
 
+  const claimOf = (day: string) => rows.get(k(`NOTIFYKEY#${day}`, `KEY#${base().dedupe_key}`))!;
+
+  it("writes email_pending in the creating transaction and clears it only after a confirmed publish", async () => {
+    const { claim } = n.buildNotification(base(), "01JEX4MP7E0000000000000000", new Date("2026-12-05T01:00:00Z"));
+    expect(claim).toMatchObject({ email_pending: true, email_attempt_at: "2026-12-05T01:00:00.000Z" });
+    // info / warning owe no e-mail.
+    expect(n.buildNotification(base({ severity: "info" }), "01JEX4MP7E0000000000000000", new Date()).claim.email_pending).toBeUndefined();
+
+    expect(await n.notify(base(), new Date("2026-12-05T01:00:00Z"))).toMatchObject({ status: "created", emailed: true });
+    expect(claimOf("2026-12-05").email_pending).toBeUndefined();
+    expect(claimOf("2026-12-05").email_attempt_at).toBeUndefined();
+    // No separate "set pending" write: only the clear after the publish.
+    expect(emailUpdates).toEqual(["REMOVE email_pending, email_attempt_at"]);
+  });
+
   it("re-sends a failed e-mail on the next occurrence that day, without a second row", async () => {
     const day = new Date("2026-12-05T01:00:00Z");
     failPublish = true;
     expect(await n.notify(base(), day)).toMatchObject({ status: "created", emailed: false });
-    expect(rows.get(k("NOTIFYKEY#2026-12-05", `KEY#${base().dedupe_key}`))!.email_pending).toBe(true);
+    expect(claimOf("2026-12-05").email_pending).toBe(true);
+    expect(claimOf("2026-12-05").email_attempt_at).toBeUndefined(); // lease released
 
     // Still failing: stays pending.
     expect(await n.notify(base(), day)).toEqual({ status: "deduped", emailed: false });
-    expect(rows.get(k("NOTIFYKEY#2026-12-05", `KEY#${base().dedupe_key}`))!.email_pending).toBe(true);
+    expect(claimOf("2026-12-05").email_pending).toBe(true);
 
     failPublish = false;
     expect(await n.notify(base(), day)).toEqual({ status: "deduped", emailed: true });
     expect(published).toHaveLength(1);
+    expect(claimOf("2026-12-05").email_pending).toBeUndefined();
     // Sent once: later occurrences are plain dedupes.
     expect(await n.notify(base(), day)).toEqual({ status: "deduped", emailed: false });
     expect(published).toHaveLength(1);
     expect([...rows.values()].filter((r) => r.sk === "META")).toHaveLength(1);
   });
 
-  it("returns within its time budget when the store hangs", async () => {
+  it("keeps the e-mail owed when the time budget cuts the publish off, and a later occurrence sends it", async () => {
+    const t0 = new Date("2026-12-05T01:00:00Z");
+    hangPublish = true;
+    expect(await n.notify(base(), t0, 50)).toEqual({ status: "failed", error: "timeout" });
+    // The row and the flag landed in the transaction; nothing cleared it.
+    expect([...rows.values()].filter((r) => r.sk === "META")).toHaveLength(1);
+    expect(claimOf("2026-12-05")).toMatchObject({ email_pending: true, email_attempt_at: t0.toISOString() });
+
+    hangPublish = false;
+    // Inside the cut-off sender's lease: no second sender.
+    expect(await n.notify(base(), new Date(t0.getTime() + 10_000))).toEqual({ status: "deduped", emailed: false });
+    expect(published).toHaveLength(0);
+    // Once the lease is stale, the next occurrence takes it and sends.
+    expect(await n.notify(base(), new Date(t0.getTime() + n.EMAIL_LEASE_MS + 1000))).toEqual({ status: "deduped", emailed: true });
+    expect(published).toHaveLength(1);
+    expect(claimOf("2026-12-05").email_pending).toBeUndefined();
+  });
+
+  it("returns within its time budget when the store hangs, with the failure metric already emitted", async () => {
     ddbDelayMs = 200;
     const t0 = Date.now();
     const r = await n.notify(base(), new Date(), 50);
     expect(r).toEqual({ status: "failed", error: "timeout" });
     expect(Date.now() - t0).toBeLessThan(180);
+    expect(metrics).toEqual([["Workforce/Notify", "WfNotifyFailures", 1]]);
   });
 
   it("records warning and info without an e-mail", async () => {
@@ -259,6 +309,15 @@ describe("runFailureNotification", () => {
     expect(input.title).toContain("2 task(s)");
     expect(input.body).toContain("alice · feed-post, bob · pr-autopilot");
     expect(input.body).toContain("POST timed out");
+  });
+
+  it("builds one tick-level notification for bindings the orchestrator could not prepare", () => {
+    const items = Array.from({ length: 22 }, (_, i) => ({ slug: `a${i}`, skill: "feed-post", reason: "binding missing project_id" }));
+    const input = n.prepFailureNotification(items);
+    expect(input).toMatchObject({ severity: "error", source: "prep-failed", dedupe_key: "prep-failed", agent_slug: null });
+    expect(input.title).toBe("Orchestrator could not prepare 22 binding(s)");
+    expect(input.body).toContain("a0 · feed-post: binding missing project_id");
+    expect(input.body).toContain("… (+2)");
   });
 
   it("counts throw and failed_artefact_redaction as failures, not skipped", () => {

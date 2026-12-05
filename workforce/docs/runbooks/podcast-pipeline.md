@@ -302,8 +302,15 @@ Applied 2026-09-27 (88/88).
 `publish.mjs` exits 4 when the `stall` verdict returned by `/podcast/publish`
 is `stalled`: an analysis article has had no podcast for `PODCAST_STALL_DAYS`
 (the `wf-podcast` Lambda's env var, default 4) or more, no row is
-`script-ready`, `approved` or `audio-ready`, and the run published nothing.
-The rule lives only in `workforce/lambdas/wf-podcast/stall.ts`; the same
+`script-ready`, `approved` or `audio-ready`, the run published nothing, **and**
+no episode was published in the last `PODCAST_STALL_DAYS` days either
+(`days_since_last_publish`: the age of the newest pubDate in the feed the route
+has just rebuilt). The last condition is what keeps the run after a healthy
+publish green: that run finds nothing in flight and publishes nothing, but an
+episode shipped hours earlier. When the last publish date is unknown (no dated
+episode in the feed), it counts as not recent and the check still fails loud;
+the verdict message and summary print `days-since-last-publish=Nd` or
+`unknown`. The rule lives only in `workforce/lambdas/wf-podcast/stall.ts`; the same
 verdict also raises an `error` operator notification (console + e-mail, once
 per UTC day; `shared/notify.ts`). The publish step itself succeeded; the red is
 about the stage before it (ML-041).
@@ -323,7 +330,9 @@ in Notion (`script-ready` → `approved`).
 A run red with exit 3 and "the publish response carries no stall verdict"
 means the deployed `wf-podcast` predates the verdict (the window between a
 merge and the data-plane deploy). The publish succeeded; re-run the pipeline
-once `deploy-workforce-data-plane.yml` is green.
+once `deploy-workforce-data-plane.yml` is green. A data-plane rollback to a
+`wf-podcast` without the verdict has the same effect: `publish.mjs` stays red
+(exit 3) on every run until the verdict-carrying version is redeployed.
 
 ## 7. Verify
 

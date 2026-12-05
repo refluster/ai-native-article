@@ -45,23 +45,38 @@ errors), and `tools-api` (interactive tool runs).
    `NOTIFYKEY#{yyyy-mm-dd}/KEY#{dedupe_key}` written in the same
    `TransactWriteItems` with `attribute_not_exists`, TTL'd after 3 days. The
    same `dedupe_key` makes at most one notification and one e-mail per day.
-   If the e-mail fails, the claim is marked `email_pending`; the next
-   occurrence that day takes the retry (a conditional `REMOVE`, so exactly
-   one caller re-sends) without writing a second row. `info` rows expire
+   For `error`, the creating transaction also writes `email_pending` (and the
+   creator's send lease); only a confirmed SNS publish clears it. A send that
+   failed, or that the time budget cut off, leaves the e-mail owed, and the
+   next occurrence that day takes the lease (a conditional update, one sender
+   at a time) and re-sends without writing a second row. `info` rows expire
    after 30 days through the table's existing `ttl` attribute; `error` and
    `warning` rows stay. No new index, no new store (R-N2).
-3. **Writers.** (a) `appendExecution` notifies for every `throw` /
-   `failed_artefact_redaction` row, keyed
-   `run-failed:{project}:{agent}:{skill}`, so no current or future EXEC
-   writer can skip it. A caller opts out with `notify_on_failure: false`
-   only when the operator is told another way: `tools-api` (the operator
-   watches the result synchronously) and the orchestrator's per-task rows of
-   a failed CCR batch POST, which send ONE batch-level notification instead
-   (`dispatch-failed:{routine_id}`) — one root cause, one e-mail. (b) `wf-podcast` `/podcast/publish` computes the stall
-   verdict (`wf-podcast/stall.ts`, now the only copy of the rule; it moved
-   from `scripts/lib/podcast-stall.mjs`), returns it as `stall`, and
-   notifies `error` on `stalled`, `info` on `awaiting-approval`.
-   `podcast-publish/publish.mjs` only reads the returned verdict.
+3. **Writers.**
+   - (a) **Failed runs.** `appendExecution` notifies for every `throw` /
+     `failed_artefact_redaction` row, keyed
+     `run-failed:{project}:{agent}:{skill}`, so no current or future EXEC
+     writer can skip it. A caller opts out with `notify_on_failure: false`
+     only when the operator is told another way, one root cause, one e-mail:
+     `tools-api` (the operator watches the result synchronously); the
+     orchestrator's per-task rows of a failed CCR batch POST, which send ONE
+     batch-level notification (`dispatch-failed:{routine_id}`); and the
+     orchestrator's per-binding prep-error rows (#650), which send ONE
+     notification per tick for every binding it could not prepare
+     (`prep-failed`, so at most one a day).
+   - (b) **Podcast stall.** `wf-podcast` `/podcast/publish` computes the
+     stall verdict (`wf-podcast/stall.ts`, now the only copy of the rule; it
+     moved from `scripts/lib/podcast-stall.mjs`), returns it as `stall`, and
+     notifies `error` on `stalled`, `info` on `awaiting-approval`.
+     `podcast-publish/publish.mjs` only reads the returned verdict. Stalled
+     needs a time signal as well as the snapshot (an aged uncovered article,
+     nothing in flight, nothing published this run): no episode published in
+     the last `PODCAST_STALL_DAYS` days, read as `days_since_last_publish`
+     from the newest pubDate of the feed the route has just rebuilt. Without
+     it, the run after every healthy publish read "stalled" (seen in
+     production on 2026-12-05). An unknown last publish counts as not recent,
+     so the check fails loud rather than going quiet. The notification is the
+     route's last step, after the response is built.
 4. **Read API** on the agents HTTP API, served by its own function
    `wf-notifications-api` (wf-agents-api is at Lambda's 20 480-byte
    resource-policy cap — ADR-0048): `GET /notifications`,

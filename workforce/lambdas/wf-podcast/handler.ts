@@ -51,7 +51,7 @@ import {
 import { getSecret } from "../shared/secrets.js";
 import { buildPodcastRss, type PodcastEpisode } from "./rss.js";
 import { podcastBacklog } from "./backlog.js";
-import { podcastStallVerdict, type PodcastStallVerdict } from "./stall.js";
+import { daysSince, podcastStallVerdict, type PodcastStallVerdict } from "./stall.js";
 import { notify } from "../shared/notify.js";
 import {
   DEFAULT_MODEL,
@@ -617,15 +617,27 @@ async function publish(): Promise<ProxyResult> {
 
   // Always rebuild the feed so newly-published episodes appear for Spotify.
   const feed = await buildRss();
-  const feedBody = JSON.parse(feed.body) as { feedUrl?: string; episodes?: number };
+  const feedBody = JSON.parse(feed.body) as { feedUrl?: string; episodes?: number; lastPublishedAt?: string | null };
   // Backlog as read before this run's flips: the pipeline turns red on a
   // stalled queue from it (publish.mjs; backlog.ts explains why).
-  const backlog = podcastBacklog(pages, Date.now(), { text: propText, slug: pageSlug });
+  const nowMs = Date.now();
+  const backlog = podcastBacklog(pages, nowMs, { text: propText, slug: pageSlug });
   // The stall rule lives in stall.ts only: publish.mjs turns `stall` into its
   // exit code, and the operator notification below reads the same verdict.
-  const stall = podcastStallVerdict(backlog, { publishedCount: published.length, stallDays: STALL_DAYS });
+  // days_since_last_publish is the time signal: the age of the newest episode
+  // in the feed just rebuilt (null = unknown, which the rule treats as not
+  // recent).
+  const stall = podcastStallVerdict(backlog, {
+    publishedCount: published.length,
+    stallDays: STALL_DAYS,
+    daysSinceLastPublish: daysSince(feedBody.lastPublishedAt, nowMs),
+  });
+  const response = json(200, { published, feedUrl: feedBody.feedUrl, episodes: feedBody.episodes, backlog, stall });
+  // Notify LAST, after the response is built: notify() never throws and is
+  // bounded to NOTIFY_TIME_BUDGET_MS (3 s), so it cannot change the response
+  // or push this route past the HTTP API's 30 s integration window.
   await notifyStall(stall);
-  return json(200, { published, feedUrl: feedBody.feedUrl, episodes: feedBody.episodes, backlog, stall });
+  return response;
 }
 
 /** One notification per verdict kind per UTC day (notify de-duplicates and
@@ -839,7 +851,12 @@ async function buildRss(): Promise<ProxyResult> {
     CacheControl: "max-age=300",
   }));
 
-  return json(200, { feedUrl: feedSelfUrl, episodes: episodes.length });
+  // The newest pubDate is the last publish time (a pubDate is fixed when the
+  // episode first enters the feed); publish() feeds its age to the stall rule.
+  // null when the feed has no episode or the newest date does not parse.
+  const newestMs = episodes.length > 0 ? epoch(episodes[0]!.pubDate) : 0;
+  const lastPublishedAt = newestMs > 0 ? new Date(newestMs).toISOString() : null;
+  return json(200, { feedUrl: feedSelfUrl, episodes: episodes.length, lastPublishedAt });
 }
 
 // ── Router ───────────────────────────────────────────────────────────────────

@@ -15,9 +15,14 @@
 //                                       attribute_not_exists, so one dedupe_key
 //                                       makes at most one notification (and one
 //                                       e-mail) per day. TTL'd after 3 days.
-//                                       `email_pending` marks an e-mail that
-//                                       failed: the next occurrence that day
-//                                       re-sends it (no second row).
+//                                       For `error`, the creating transaction
+//                                       writes `email_pending=true` (plus an
+//                                       `email_attempt_at` lease) and only a
+//                                       CONFIRMED SNS publish clears it. A send
+//                                       that failed, or was cut off by the time
+//                                       budget, leaves it set, and the next
+//                                       occurrence that day re-sends (no second
+//                                       row).
 //
 // Severity `error` is also published to the alarm topic (WfAlarmTopic,
 // ALARM_TOPIC_ARN — the operator's e-mail subscription). The e-mail carries
@@ -27,8 +32,10 @@
 //
 // `notify` NEVER throws and is time-bounded (NOTIFY_TIME_BUDGET_MS; the SNS
 // client makes one attempt): a failure to notify is logged loudly
-// (`wf_notify_failed` / `wf_notify_email_failed` — CloudWatch metric filters in
-// template.yaml alarm on both) and the caller's main work carries on.
+// (`wf_notify_failed` / `wf_notify_email_failed`) and counted in the
+// code-emitted `WfNotifyFailures` metric (Workforce/Notify), which
+// WfNotifyFailuresAlarm in template.yaml watches; the caller's main work
+// carries on.
 // Single operator (C-3): no per-user state.
 
 import { PublishCommand, SNSClient } from "@aws-sdk/client-sns";
@@ -54,6 +61,12 @@ export const INFO_TTL_SECONDS = 30 * 86_400;
 /** Upper bound on one notify() call, so a hot path (POST /agents/{slug}/engagements,
  *  10 s Lambda timeout) can never time out because of it. */
 export const NOTIFY_TIME_BUDGET_MS = 3000;
+/** How long one sender holds the e-mail lease (`email_attempt_at`). Far above
+ *  the SNS client's 2 s request timeout, so two senders never overlap; a
+ *  sender cut off mid-send is replaced by the next occurrence after this. */
+export const EMAIL_LEASE_MS = 60_000;
+/** Upper bound on the failure metric the timeout path awaits before resolving. */
+const TIMEOUT_METRIC_BUDGET_MS = 500;
 
 const CONSOLE_BASE = (process.env.WF_CONSOLE_BASE_URL ?? "https://workforce.kohuehara.xyz").replace(/\/+$/, "");
 
@@ -100,8 +113,11 @@ export interface NotificationDedupeRow {
   notification_id: string;
   created_at: string;
   ttl: number;
-  /** Set when this claim's e-mail failed; the next occurrence that day re-sends. */
+  /** `error` only: set at creation, cleared after a confirmed SNS publish.
+   *  Still set = the e-mail has not gone; the next occurrence that day re-sends. */
   email_pending?: boolean;
+  /** When the current sender took the e-mail (ISO); a lease, see EMAIL_LEASE_MS. */
+  email_attempt_at?: string;
 }
 
 /** The console contract (GET /notifications item). */
@@ -185,6 +201,12 @@ export function buildNotification(
     created_at: createdAt,
     ttl: Math.floor(now.getTime() / 1000) + DEDUPE_TTL_SECONDS,
   };
+  if (input.severity === "error") {
+    // Written in the creating transaction: the e-mail is owed until a publish
+    // is confirmed, and the creator holds the lease to send it.
+    claim.email_pending = true;
+    claim.email_attempt_at = createdAt;
+  }
   return { row, claim };
 }
 
@@ -277,25 +299,48 @@ async function sendEmail(row: NotificationRow, input: NotifyInput): Promise<bool
   }
 }
 
-/** Mark (pending=true) or claim for a retry (pending=false, conditional on it
- *  being set) the claim's e-mail state. The claim returns true when the
- *  update applied. */
-async function setEmailPending(claim: NotificationDedupeRow, pending: boolean, input: NotifyInput): Promise<boolean> {
+/** The e-mail state transitions on the dedupe claim. Each returns true when
+ *  the update applied; a store error is logged loudly and reads as false.
+ *    take:    a later occurrence takes the lease for a pending e-mail
+ *             (none held, or the holder's lease is older than EMAIL_LEASE_MS);
+ *    sent:    a confirmed publish clears the flag and the lease;
+ *    release: a failed publish drops the lease, keeping the flag, so the
+ *             next occurrence can retry at once. */
+async function emailState(
+  claim: NotificationDedupeRow,
+  op: "take" | "sent" | "release",
+  now: Date,
+  input: NotifyInput,
+): Promise<boolean> {
+  const update =
+    op === "take"
+      ? {
+          UpdateExpression: "SET email_attempt_at = :now",
+          ConditionExpression: "email_pending = :t AND (attribute_not_exists(email_attempt_at) OR email_attempt_at < :stale)",
+          ExpressionAttributeValues: {
+            ":t": true,
+            ":now": now.toISOString(),
+            ":stale": new Date(now.getTime() - EMAIL_LEASE_MS).toISOString(),
+          },
+        }
+      : op === "sent"
+        ? { UpdateExpression: "REMOVE email_pending, email_attempt_at", ConditionExpression: "attribute_exists(pk)" }
+        : { UpdateExpression: "REMOVE email_attempt_at", ConditionExpression: "attribute_exists(pk)" };
   try {
-    await ddb.send(new UpdateCommand({
-      TableName: tableName(),
-      Key: { pk: claim.pk, sk: claim.sk },
-      ...(pending
-        ? { UpdateExpression: "SET email_pending = :t", ConditionExpression: "attribute_exists(pk)" }
-        : { UpdateExpression: "REMOVE email_pending", ConditionExpression: "email_pending = :t" }),
-      ExpressionAttributeValues: { ":t": true },
-    }));
+    await ddb.send(new UpdateCommand({ TableName: tableName(), Key: { pk: claim.pk, sk: claim.sk }, ...update }));
     return true;
   } catch (err) {
     if ((err as { name?: string })?.name === "ConditionalCheckFailedException") return false;
     await loud("wf_notify_failed", input, err);
     return false;
   }
+}
+
+/** Send the owed e-mail, then record the outcome on the claim. */
+async function sendAndRecord(row: NotificationRow, claim: NotificationDedupeRow, now: Date, input: NotifyInput): Promise<boolean> {
+  const emailed = await sendEmail(row, input);
+  await emailState(claim, emailed ? "sent" : "release", now, input);
+  return emailed;
 }
 
 async function notifyOnce(input: NotifyInput, now: Date): Promise<NotifyResult> {
@@ -320,30 +365,29 @@ async function notifyOnce(input: NotifyInput, now: Date): Promise<NotifyResult> 
       await loud("wf_notify_failed", input, err);
       return { status: "failed", error: err instanceof Error ? err.message : String(err) };
     }
-    // Already notified today. If that e-mail failed, this occurrence takes the
-    // retry (the conditional REMOVE lets exactly one caller have it) and
-    // re-sends — no second notification row.
+    // Already notified today. If that e-mail is still owed (failed, or cut off
+    // by the time budget), this occurrence takes the lease (a conditional
+    // update, so one sender at a time) and re-sends — no second row. The flag
+    // is cleared only after the publish is confirmed.
     let emailed = false;
-    if (row.severity === "error" && (await setEmailPending(claim, false, input))) {
-      emailed = await sendEmail(row, input);
-      if (!emailed) await setEmailPending(claim, true, input);
+    if (row.severity === "error" && (await emailState(claim, "take", now, input))) {
+      emailed = await sendAndRecord(row, claim, now, input);
     }
     console.log(JSON.stringify({ event: "wf_notify_deduped", source: input.source, dedupe_key: input.dedupe_key, day: row.day, emailed }));
     return { status: "deduped", emailed };
   }
   let emailed = false;
-  if (row.severity === "error") {
-    emailed = await sendEmail(row, input);
-    if (!emailed) await setEmailPending(claim, true, input);
-  }
+  // The creator already holds the lease (written in the transaction).
+  if (row.severity === "error") emailed = await sendAndRecord(row, claim, now, input);
   console.log(JSON.stringify({ event: "wf_notify_created", id: row.notification_id, source: row.source, severity: row.severity, emailed }));
   return { status: "created", id: row.notification_id, emailed };
 }
 
 /**
  * Record a notification (and e-mail it when `severity` is `error`). Never
- * throws, and returns within `budgetMs` (a call still in flight then is
- * reported `failed` and logged; it may still land). `deduped` = the same
+ * throws, and returns within `budgetMs` plus at most 500 ms for the failure
+ * metric (a call still in flight then is reported `failed`, logged and
+ * counted; it may still land, and an e-mail it did not confirm stays owed). `deduped` = the same
  * dedupe_key already notified today.
  */
 export async function notify(
@@ -354,8 +398,12 @@ export async function notify(
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<NotifyResult>((resolve) => {
     timer = setTimeout(() => {
-      void loud("wf_notify_failed", input, new Error(`notify exceeded its ${budgetMs} ms budget`));
-      resolve({ status: "failed", error: "timeout" });
+      // Await the failure metric too, but bounded: a hung CloudWatch call must
+      // not stretch the caller's budget by more than TIMEOUT_METRIC_BUDGET_MS.
+      void Promise.race([
+        loud("wf_notify_failed", input, new Error(`notify exceeded its ${budgetMs} ms budget`)),
+        new Promise<void>((r) => setTimeout(r, TIMEOUT_METRIC_BUDGET_MS)),
+      ]).then(() => resolve({ status: "failed", error: "timeout" }));
     }, budgetMs);
   });
   try {
@@ -418,6 +466,23 @@ export function dispatchBatchFailureNotification(batch: {
     title: `CCR dispatch failed: ${tasks.length} task(s) not started`,
     body: `Routine ${batch.routineId}. Tasks: ${shown}. Error: ${batch.reason.trim() || "(none recorded)"}`,
     dedupe_key: `dispatch-failed:${batch.routineId}`.slice(0, NOTIFICATION_DEDUPE_KEY_MAX_CHARS),
+    agent_slug: null,
+    link: null,
+  };
+}
+
+/** ONE notification for every binding the orchestrator tick could not prepare
+ *  (missing project_id, unknown skill, credential read error). The per-binding
+ *  EXEC rows opt out of their own notification. Keyed `prep-failed`: the
+ *  dedupe claim is already per UTC day, so this is at most one per day. */
+export function prepFailureNotification(items: Array<{ slug: string; skill: string; reason: string }>): NotifyInput {
+  const shown = items.slice(0, 20).map((i) => `${i.slug} · ${i.skill}: ${i.reason.trim().slice(0, 160) || "(none recorded)"}`);
+  return {
+    severity: "error",
+    source: "prep-failed",
+    title: `Orchestrator could not prepare ${items.length} binding(s)`,
+    body: shown.join("\n") + (items.length > 20 ? `\n… (+${items.length - 20})` : ""),
+    dedupe_key: "prep-failed",
     agent_slug: null,
     link: null,
   };

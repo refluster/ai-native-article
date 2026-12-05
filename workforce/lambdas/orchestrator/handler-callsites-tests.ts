@@ -88,6 +88,38 @@ beforeEach(() => {
   m.claimDispatchSlot.mockImplementation(async () => ({ claimed: true, claimed_at: "2026-11-03T00:00:00.000Z" }));
 });
 
+describe("handler() prep-error path", () => {
+  // #932 review: N bindings the tick cannot prepare → N EXEC rows that opt out
+  // of their own notification, and ONE notification for the tick.
+  it("writes a throw row per failed binding and raises one prep-failed notification", async () => {
+    m.scanPrefix.mockResolvedValueOnce({
+      items: [agent("alice", "proj-a"), agent("bob", "proj-b")],
+      cursor: undefined,
+    });
+    m.getCredential.mockRejectedValue(new Error("credential read failed"));
+
+    const result = await handler({}, {} as never);
+
+    const r = rows();
+    expect(r).toHaveLength(2);
+    for (const x of r) {
+      expect(x.status).toBe("throw");
+      expect(x.notify_on_failure).toBe(false);
+    }
+    expect(result.skipped.map((s) => s.reason)).toEqual([
+      expect.stringMatching(/^ccr_prep_error: /),
+      expect.stringMatching(/^ccr_prep_error: /),
+    ]);
+    expect(m.fireCcrRoutine).not.toHaveBeenCalled();
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    const input = notifySpy.mock.calls[0]![0] as { source: string; dedupe_key: string; title: string; body: string };
+    expect(input).toMatchObject({ severity: "error", source: "prep-failed", dedupe_key: "prep-failed" });
+    expect(input.title).toContain("2 binding(s)");
+    expect(input.body).toContain("alice · feed-post");
+    expect(input.body).toContain("bob · feed-post");
+  });
+});
+
 describe("handler() batch-error loop", () => {
   // Catches: the loop being deleted, or writing one row per batch instead of
   // one per task; and each row taking another task's project (held/items drift).

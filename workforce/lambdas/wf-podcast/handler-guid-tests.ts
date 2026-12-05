@@ -378,10 +378,37 @@ describe("wf-podcast publish: the stall verdict", () => {
     pages = [analysis("3e3d0f0b-e61e-8101-aaaa-a1a1a1a1a1a1", "2020-01-01T00:00:00Z")];
     const r = await post("/podcast/publish");
     expect(r.status).toBe(200);
-    expect(r.json.stall).toMatchObject({ state: "stalled", stall_days: 4 });
+    // An empty feed: the last publish is unknown, which counts as not recent.
+    expect(r.json.stall).toMatchObject({ state: "stalled", stall_days: 4, days_since_last_publish: null });
     expect(r.json.backlog.uncovered).toBe(1);
     expect(notifySpy).toHaveBeenCalledTimes(1);
     expect(notifySpy.mock.calls[0]![0]).toMatchObject({ severity: "error", source: "podcast-stall", dedupe_key: "podcast-stall" });
+  });
+
+  // An episode already in the feed, dated `daysAgo` days back (no prior feed,
+  // so its pubDate is its PublishedAt).
+  const shipped = (daysAgo: number) =>
+    page("3e3d0f0b-e61e-8109-eeee-e9e9e9e9e9e9", {
+      ...status("published"),
+      ...audio("https://cdn.example/podcast/audio/e9e9e9e9e9e9.mp3"),
+      PublishedAt: { type: "date", date: { start: new Date(Date.now() - daysAgo * 86_400_000).toISOString().slice(0, 10) } },
+    });
+
+  it("is not stalled the run after an episode shipped (the 2026-12-05 false red)", async () => {
+    pages = [analysis("3e3d0f0b-e61e-8101-aaaa-a1a1a1a1a1a1", "2020-01-01T00:00:00Z"), shipped(1)];
+    const r = await post("/podcast/publish");
+    expect(r.json.published).toEqual([]);
+    expect(r.json.stall.state).toBe("ok");
+    expect(r.json.stall.days_since_last_publish).toBeLessThanOrEqual(1);
+    expect(notifySpy).not.toHaveBeenCalled();
+  });
+
+  it("is stalled when the newest episode in the feed is older than stall_days", async () => {
+    pages = [analysis("3e3d0f0b-e61e-8101-aaaa-a1a1a1a1a1a1", "2020-01-01T00:00:00Z"), shipped(18)];
+    const r = await post("/podcast/publish");
+    expect(r.json.stall.state).toBe("stalled");
+    expect(r.json.stall.days_since_last_publish).toBeGreaterThanOrEqual(17);
+    expect(notifySpy).toHaveBeenCalledTimes(1);
   });
 
   it("notifies info, not error, while scripts wait for approval", async () => {
