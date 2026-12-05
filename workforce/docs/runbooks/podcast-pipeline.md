@@ -297,6 +297,25 @@ Applied 2026-09-27 (88/88).
 
 ---
 
+## 6a. When the pipeline run is red with "Podcast queue stalled"
+
+`publish.mjs` exits 4 when an analysis article has had no podcast for
+`PODCAST_STALL_DAYS` (default 4) or more, no row is `script-ready`, `approved`
+or `audio-ready`, and the run published nothing. The publish step itself
+succeeded; the red is about the stage before it (ML-041).
+
+1. Read the latest `podcast-script` runs for Rhys (console → agent → runs). The
+   picker's stderr names each article it stepped past and the URL that did not
+   resolve.
+2. If every remaining article is stepped past, replace the unreachable
+   SourceURLs in Notion with ones the citation guard can reach. The picker
+   probes again on the next fire.
+3. If the cadence did not fire at all, check the binding and the
+   `wf-orchestrator-tick` rule.
+
+A run that prints `N script(s) wait for approval` is not a stall: approve them
+in Notion (`script-ready` → `approved`).
+
 ## 7. Verify
 
 - `node workforce/scripts/validate-skills.mjs` green (podcast-* skills C1–C3).

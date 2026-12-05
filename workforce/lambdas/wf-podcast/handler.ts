@@ -50,6 +50,7 @@ import {
 
 import { getSecret } from "../shared/secrets.js";
 import { buildPodcastRss, type PodcastEpisode } from "./rss.js";
+import { podcastBacklog } from "./backlog.js";
 import {
   DEFAULT_MODEL,
   DEFAULT_HISS_LIMITS,
@@ -612,7 +613,10 @@ async function publish(): Promise<ProxyResult> {
   // Always rebuild the feed so newly-published episodes appear for Spotify.
   const feed = await buildRss();
   const feedBody = JSON.parse(feed.body) as { feedUrl?: string; episodes?: number };
-  return json(200, { published, feedUrl: feedBody.feedUrl, episodes: feedBody.episodes });
+  // Backlog as read before this run's flips: the pipeline turns red on a
+  // stalled queue from it (publish.mjs; backlog.ts explains why).
+  const backlog = podcastBacklog(pages, Date.now(), { text: propText, slug: pageSlug });
+  return json(200, { published, feedUrl: feedBody.feedUrl, episodes: feedBody.episodes, backlog });
 }
 
 // ── Story 6: build RSS ───────────────────────────────────────────────────────
