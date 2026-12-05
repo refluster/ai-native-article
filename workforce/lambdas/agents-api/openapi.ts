@@ -939,7 +939,7 @@ paths:
         - { name: cursor, in: query, required: false, schema: { type: string }, description: 'Opaque next_cursor from the previous page.' }
       responses:
         "200":
-          description: 'OK — { notifications: [{ id, created_at, severity: error|warning|info, source, title, body, agent_slug|null, link|null, read_at|null }], unread, next_cursor|null }'
+          description: 'OK — { notifications: [{ id, created_at, severity: error|warning|info, source, title, body, agent_slug|null, link|null, read_at|null }], unread, next_cursor|null }. unread is counted on an index and is eventually consistent: right after a mark-read it can still include that notification for a moment.'
         "400": { description: 'invalid_limit / invalid_cursor' }
         "403": { description: 'forbidden — no IAM principal' }
   /notifications/{id}/read:

@@ -13,6 +13,8 @@ const k = (pk: string, sk: string) => `${pk}|${sk}`;
 /** Fake DynamoDB page size for GSI1 queries, to prove the drains loop. */
 const GSI1_PAGE = 2;
 let failNextTransact: Error | undefined;
+/** When set, every ddb.send waits this long first (the time-budget test). */
+let ddbDelayMs = 0;
 
 function cancelled(codes: string[]): Error {
   return Object.assign(new Error("Transaction cancelled"), {
@@ -27,6 +29,7 @@ function condFailed(): Error {
 vi.mock("./ddb.js", () => ({
   ddb: {
     send: vi.fn(async (cmd: { constructor: { name: string }; input: any }) => {
+      if (ddbDelayMs) await new Promise((r) => setTimeout(r, ddbDelayMs));
       const kind = cmd.constructor.name;
       const input = cmd.input;
       if (kind === "TransactWriteCommand") {
@@ -55,6 +58,14 @@ vi.mock("./ddb.js", () => ({
         if (input.Select === "COUNT") return { Count: page.length, LastEvaluatedKey: lek };
         return { Items: page.map((r) => ({ ...r })), LastEvaluatedKey: lek };
       }
+      if (kind === "UpdateCommand" && input.UpdateExpression.includes("email_pending")) {
+        const claim = rows.get(k(input.Key.pk, input.Key.sk));
+        if (!claim) throw condFailed();
+        if (input.UpdateExpression.startsWith("SET")) claim.email_pending = true;
+        else if (claim.email_pending === true) delete claim.email_pending;
+        else throw condFailed();
+        return {};
+      }
       if (kind === "UpdateCommand") {
         const row = rows.get(k(input.Key.pk, input.Key.sk));
         if (!row) throw condFailed();
@@ -67,6 +78,11 @@ vi.mock("./ddb.js", () => ({
       throw new Error(`unexpected command ${kind}`);
     }),
   },
+}));
+
+const metrics: Array<[string, string, number]> = [];
+vi.mock("./cw-metric.js", () => ({
+  putCountMetric: vi.fn(async (ns: string, name: string, v: number) => { metrics.push([ns, name, v]); }),
 }));
 
 const published: Array<{ TopicArn: string; Subject: string; Message: string }> = [];
@@ -92,7 +108,7 @@ const base = (over: Partial<Parameters<typeof n.notify>[0]> = {}) => ({
   source: "run-failed",
   title: "rhys · podcast-script failed",
   body: "Error: HEAD https://techcrunch.com/x → 403",
-  dedupe_key: "run-failed:rhys:podcast-script",
+  dedupe_key: "run-failed:agent-workforce:rhys:podcast-script",
   agent_slug: "rhys",
   link: "/agents/rhys",
   ...over,
@@ -101,8 +117,10 @@ const base = (over: Partial<Parameters<typeof n.notify>[0]> = {}) => ({
 beforeEach(() => {
   rows.clear();
   published.length = 0;
+  metrics.length = 0;
   failPublish = false;
   failNextTransact = undefined;
+  ddbDelayMs = 0;
   process.env.ALARM_TOPIC_ARN = "arn:aws:sns:us-west-2:1:wf-alarm-topic-test";
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(console, "log").mockImplementation(() => {});
@@ -113,16 +131,46 @@ describe("notify", () => {
     const day1 = new Date("2026-12-05T01:00:00Z");
     const first = await n.notify(base(), day1);
     expect(first).toMatchObject({ status: "created", emailed: true });
-    expect(await n.notify(base(), new Date("2026-12-05T23:59:00Z"))).toEqual({ status: "deduped" });
+    expect(await n.notify(base(), new Date("2026-12-05T23:59:00Z"))).toEqual({ status: "deduped", emailed: false });
     expect(published).toHaveLength(1);
     expect(published[0]!.TopicArn).toBe(process.env.ALARM_TOPIC_ARN);
     expect(published[0]!.Message).toContain("https://workforce.kohuehara.xyz/agents/rhys");
+    // The body (raw error text) never leaves the console row.
+    expect(published[0]!.Message).not.toContain("techcrunch");
+    expect(published[0]!.Message).toContain("rhys · podcast-script failed");
 
     // A new UTC day notifies again.
     expect(await n.notify(base(), new Date("2026-12-06T00:00:01Z"))).toMatchObject({ status: "created" });
     expect(published).toHaveLength(2);
     // A different key on the same day is its own notification.
     expect(await n.notify(base({ dedupe_key: "run-failed:rhys:other" }), day1)).toMatchObject({ status: "created" });
+  });
+
+  it("re-sends a failed e-mail on the next occurrence that day, without a second row", async () => {
+    const day = new Date("2026-12-05T01:00:00Z");
+    failPublish = true;
+    expect(await n.notify(base(), day)).toMatchObject({ status: "created", emailed: false });
+    expect(rows.get(k("NOTIFYKEY#2026-12-05", `KEY#${base().dedupe_key}`))!.email_pending).toBe(true);
+
+    // Still failing: stays pending.
+    expect(await n.notify(base(), day)).toEqual({ status: "deduped", emailed: false });
+    expect(rows.get(k("NOTIFYKEY#2026-12-05", `KEY#${base().dedupe_key}`))!.email_pending).toBe(true);
+
+    failPublish = false;
+    expect(await n.notify(base(), day)).toEqual({ status: "deduped", emailed: true });
+    expect(published).toHaveLength(1);
+    // Sent once: later occurrences are plain dedupes.
+    expect(await n.notify(base(), day)).toEqual({ status: "deduped", emailed: false });
+    expect(published).toHaveLength(1);
+    expect([...rows.values()].filter((r) => r.sk === "META")).toHaveLength(1);
+  });
+
+  it("returns within its time budget when the store hangs", async () => {
+    ddbDelayMs = 200;
+    const t0 = Date.now();
+    const r = await n.notify(base(), new Date(), 50);
+    expect(r).toEqual({ status: "failed", error: "timeout" });
+    expect(Date.now() - t0).toBeLessThan(180);
   });
 
   it("records warning and info without an e-mail", async () => {
@@ -137,6 +185,7 @@ describe("notify", () => {
     expect(r).toMatchObject({ status: "created", emailed: false });
     expect([...rows.values()].some((x) => x.sk === "META")).toBe(true);
     expect(String((console.error as any).mock.calls[0][0])).toContain("wf_notify_email_failed");
+    expect(metrics).toEqual([["Workforce/Notify", "WfNotifyFailures", 1]]);
   });
 
   it("never throws: a store failure or a bad input comes back as failed", async () => {
@@ -146,6 +195,12 @@ describe("notify", () => {
     expect(await n.notify(base({ severity: "fatal" as any }))).toMatchObject({ status: "failed" });
     expect(published).toHaveLength(0);
     expect(String((console.error as any).mock.calls[0][0])).toContain("wf_notify_failed");
+    // Each failure ticks the metric the WfNotifyFailures alarm watches.
+    expect(metrics).toEqual([
+      ["Workforce/Notify", "WfNotifyFailures", 1],
+      ["Workforce/Notify", "WfNotifyFailures", 1],
+      ["Workforce/Notify", "WfNotifyFailures", 1],
+    ]);
   });
 });
 
@@ -160,8 +215,17 @@ describe("buildNotification / snsMessage", () => {
     expect(row.title.length).toBe(n.NOTIFICATION_TITLE_MAX_CHARS);
     expect(row.body.length).toBe(n.NOTIFICATION_BODY_MAX_CHARS);
     expect(row).toMatchObject({ gsi3pk: "NOTIFICATIONS", gsi3sk: now.toISOString(), gsi1pk: "NOTIFICATIONS#UNREAD", day: "2026-12-05" });
-    expect(claim).toMatchObject({ pk: "NOTIFYKEY#2026-12-05", sk: "KEY#run-failed:rhys:podcast-script" });
+    expect(claim).toMatchObject({ pk: "NOTIFYKEY#2026-12-05", sk: "KEY#run-failed:agent-workforce:rhys:podcast-script" });
     expect(claim.ttl).toBe(Math.floor(now.getTime() / 1000) + 3 * 86400);
+    expect(row.ttl).toBeUndefined();
+  });
+
+  it("gives info rows a 30-day TTL and keeps error / warning rows", () => {
+    const now = new Date("2026-12-05T09:00:00Z");
+    const id = "01JEX4MP7E0000000000000000";
+    expect(n.buildNotification(base({ severity: "info" }), id, now).row.ttl).toBe(Math.floor(now.getTime() / 1000) + 30 * 86400);
+    expect(n.buildNotification(base({ severity: "warning" }), id, now).row.ttl).toBeUndefined();
+    expect(n.buildNotification(base({ severity: "error" }), id, now).row.ttl).toBeUndefined();
   });
 
   it("keeps the SNS subject printable ASCII under 100 chars", () => {
@@ -180,10 +244,21 @@ describe("runFailureNotification", () => {
     });
     expect(input).toMatchObject({
       severity: "error", source: "run-failed", agent_slug: "rhys", link: "/agents/rhys",
-      dedupe_key: "run-failed:rhys:podcast-script", title: "rhys · podcast-script failed",
+      dedupe_key: "run-failed:agent-workforce:rhys:podcast-script", title: "rhys · podcast-script failed",
     });
     expect(input.body).toContain("citation guard: HEAD 403");
     expect(input.body).toContain("18 consecutive failures");
+  });
+
+  it("builds one batch-level notification for a failed CCR dispatch", () => {
+    const input = n.dispatchBatchFailureNotification({
+      routineId: "trig_abc", reason: "POST timed out",
+      items: [{ slug: "alice", skill: "feed-post" }, { slug: "bob", skill: "pr-autopilot" }],
+    });
+    expect(input).toMatchObject({ severity: "error", source: "dispatch-failed", dedupe_key: "dispatch-failed:trig_abc", agent_slug: null });
+    expect(input.title).toContain("2 task(s)");
+    expect(input.body).toContain("alice · feed-post, bob · pr-autopilot");
+    expect(input.body).toContain("POST timed out");
   });
 
   it("counts throw and failed_artefact_redaction as failures, not skipped", () => {

@@ -320,6 +320,11 @@ about the stage before it (ML-041).
 A run that prints `N script(s) wait for approval` is not a stall: approve them
 in Notion (`script-ready` → `approved`).
 
+A run red with exit 3 and "the publish response carries no stall verdict"
+means the deployed `wf-podcast` predates the verdict (the window between a
+merge and the data-plane deploy). The publish succeeded; re-run the pipeline
+once `deploy-workforce-data-plane.yml` is green.
+
 ## 7. Verify
 
 - `node workforce/scripts/validate-skills.mjs` green (podcast-* skills C1–C3).

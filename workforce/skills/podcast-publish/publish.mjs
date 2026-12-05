@@ -20,12 +20,15 @@
 // workforce/lambdas/wf-podcast/stall.ts — the same verdict raises the operator
 // notification there — so this script only reads it. The publish itself has
 // already happened and stands. Scripts waiting for approval are printed as a
-// warning.
+// warning. A response with no verdict means the deployed Lambda predates it
+// (the window between merge and the data-plane deploy): that exits 3, loud,
+// rather than passing unchecked.
 //
 // Env: WF_PODCAST_API_BASE (default prod execute-api), AWS_REGION (us-west-2).
 //
 // Exit codes: 0 published (JSON carries published[] + feedUrl), 1 missing
 // creds or bad env, 2 Lambda 4xx, 3 Lambda 5xx / network / unreadable response
+// / no stall verdict in the response
 // (fail loud), 4 published but the queue is stalled.
 
 import { spawnSync } from "node:child_process";
@@ -68,9 +71,15 @@ if (status >= 200 && status < 300) {
   const verdict = body.stall;
   const known = new Set(["ok", "awaiting-approval", "stalled"]);
   if (!verdict || typeof verdict !== "object" || !known.has(verdict.state)) {
-    // A Lambda deployed before the verdict field: say so rather than pass silently.
-    console.error("::warning title=Podcast queue::the publish response carries no stall verdict; stall check not run");
-    process.exit(0);
+    // The deployed wf-podcast predates the stall verdict (the rule lives only
+    // in the Lambda, so there is nothing to compute here). Fail loud: the
+    // publish stands, but the stall check did not run.
+    console.error(
+      "::error title=Podcast queue::the publish response carries no stall verdict — the deployed wf-podcast Lambda " +
+        "predates it (deploy the data plane: deploy-workforce-data-plane.yml). The publish itself succeeded; " +
+        "the stall check did not run.",
+    );
+    process.exit(3);
   }
   if (verdict.state === "stalled") {
     console.error(`::error title=Podcast queue stalled::${verdict.message}`);

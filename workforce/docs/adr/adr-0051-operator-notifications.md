@@ -26,9 +26,18 @@ errors), and `tools-api` (interactive tool runs).
 
 1. **One writer.** `workforce/lambdas/shared/notify.ts:notify()` records a
    notification and, for severity `error`, publishes it to the existing
-   `WfAlarmTopic` (the operator's e-mail subscription). It never throws: a
-   failure to notify is logged as `wf_notify_failed` /
-   `wf_notify_email_failed` and the caller carries on.
+   `WfAlarmTopic` (the operator's e-mail subscription). The e-mail carries
+   title, severity, source, agent and the console link only — **never the
+   body**, which can hold raw error text; the full text stays in the console
+   row behind AWS_IAM. `notify` never throws and is time-bounded (3 s overall;
+   the SNS client makes one attempt with short timeouts), so a hot path such
+   as `POST /agents/{slug}/engagements` (10 s Lambda timeout) cannot time out
+   because of it. A failure to notify is logged as `wf_notify_failed` /
+   `wf_notify_email_failed`, ticks the `WfNotifyFailures` metric
+   (`Workforce/Notify`) and `WfNotifyFailuresAlarm` e-mails the operator —
+   the notifier's own failure is noticed. (A metric emitted from the code, not
+   a log metric filter: the Lambda log groups are not declared in the stack
+   and their `/aws/lambda/…` names cannot pass the R-N7 `*Name` lint.)
 2. **Row family** (`data-model.md` "Notification rows"):
    `NOTIFICATION#{ulid}/META` listed newest-first through a GSI3
    `NOTIFICATIONS` partition, with a sparse GSI1 `NOTIFICATIONS#UNREAD` key
@@ -36,12 +45,19 @@ errors), and `tools-api` (interactive tool runs).
    `NOTIFYKEY#{yyyy-mm-dd}/KEY#{dedupe_key}` written in the same
    `TransactWriteItems` with `attribute_not_exists`, TTL'd after 3 days. The
    same `dedupe_key` makes at most one notification and one e-mail per day.
-   No new index, no new store (R-N2).
+   If the e-mail fails, the claim is marked `email_pending`; the next
+   occurrence that day takes the retry (a conditional `REMOVE`, so exactly
+   one caller re-sends) without writing a second row. `info` rows expire
+   after 30 days through the table's existing `ttl` attribute; `error` and
+   `warning` rows stay. No new index, no new store (R-N2).
 3. **Writers.** (a) `appendExecution` notifies for every `throw` /
-   `failed_artefact_redaction` row, keyed `run-failed:{agent}:{skill}`, so
-   no current or future EXEC writer can skip it; a caller whose operator is
-   watching synchronously opts out (`notify_on_failure: false` —
-   `tools-api`). (b) `wf-podcast` `/podcast/publish` computes the stall
+   `failed_artefact_redaction` row, keyed
+   `run-failed:{project}:{agent}:{skill}`, so no current or future EXEC
+   writer can skip it. A caller opts out with `notify_on_failure: false`
+   only when the operator is told another way: `tools-api` (the operator
+   watches the result synchronously) and the orchestrator's per-task rows of
+   a failed CCR batch POST, which send ONE batch-level notification instead
+   (`dispatch-failed:{routine_id}`) — one root cause, one e-mail. (b) `wf-podcast` `/podcast/publish` computes the stall
    verdict (`wf-podcast/stall.ts`, now the only copy of the rule; it moved
    from `scripts/lib/podcast-stall.mjs`), returns it as `stall`, and
    notifies `error` on `stalled`, `info` on `awaiting-approval`.
@@ -78,14 +94,20 @@ errors), and `tools-api` (interactive tool runs).
 - Cost (W-3): per notification, one 2-item transaction (~4 WCU) and at most
   one SNS e-mail publish; per console read, one GSI3 page query plus a COUNT
   over unread rows only. A few notifications a day — well under USD 0.01 a
-  month. One CloudWatch alarm on the new function (USD 0.10/month).
+  month. Two CloudWatch alarms (`WfNotifyFailuresAlarm`,
+  `WfNotificationsApiErrorsAlarm`, USD 0.20/month); custom metric data
+  points only on failures.
+- The notifier-failure alarm e-mails through the same topic, so a broken
+  topic cannot report itself; the logs and the metric still record it.
 - Known gaps, not covered here: a CCR run that dies without writing back
   leaves only a `dispatched` breadcrumb (the daily `wf-audit` orphan-dispatch
   alarm covers it); a run that reports `skipped` while effectively failing is
   invisible by construction; a cadence that is not firing at all records
   nothing (the podcast stall verdict covers that one queue only).
 - `notify` is awaited inside `appendExecution`: a failed-run write gains one
-  transaction and one SNS call of latency.
+  transaction and one SNS call of latency, capped at 3 s. A call that hits
+  the cap is reported failed and may still land; if it lands, the dedupe
+  claim keeps it single.
 
 ## Related
 

@@ -22,6 +22,8 @@ vi.mock("../shared/notify.js", async () => {
   };
 });
 vi.mock("../shared/ddb.js", () => ({ ddb: { send: vi.fn() } }));
+const metric = vi.fn(async (..._a: unknown[]) => {});
+vi.mock("../shared/cw-metric.js", () => ({ putCountMetric: (...a: unknown[]) => metric(...a) }));
 
 const { handler, parseLimit } = await import("./handler.js");
 
@@ -117,6 +119,8 @@ describe("POST /notifications/{id}/read and /read-all", () => {
   it("answers 500 without leaking the error", async () => {
     markAll.mockRejectedValue(new Error("throttled"));
     expect(await call(ev("POST /notifications/read-all"))).toEqual({ status: 500, body: { error: "internal_error" } });
+    // Counted for the alarm: the invocation itself does not error.
+    expect(metric).toHaveBeenCalledWith("Workforce/Notify", "WfNotificationsApiErrors", 1);
   });
 });
 

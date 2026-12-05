@@ -534,7 +534,7 @@ describe("appendExecution — failed-run notification (#932)", () => {
     await project.appendExecution(run("failed_artefact_redaction"));
     expect(notifySpy).toHaveBeenCalledTimes(2);
     expect(notifySpy.mock.calls[0]![0]).toMatchObject({
-      severity: "error", agent_slug: "rhys", dedupe_key: "run-failed:rhys:podcast-script",
+      severity: "error", agent_slug: "rhys", dedupe_key: "run-failed:alpha:rhys:podcast-script",
     });
     expect((notifySpy.mock.calls[0]![0] as { body: string }).body).toContain("citation guard: HEAD 403");
   });

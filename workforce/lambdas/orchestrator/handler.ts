@@ -44,6 +44,7 @@ import { matchesNow } from "../shared/cron-match.js";
 import { findRecentPRs } from "../shared/github.js";
 import { fireCcrRoutine, routineIdFromSpec, type CcrFireTask } from "../shared/ccr-fire.js";
 import { appendExecution, asProjectId, getCredential, selfProjectId, type ProjectId } from "../shared/project.js";
+import { dispatchBatchFailureNotification, notify } from "../shared/notify.js";
 import { mintEngagementToken } from "../shared/engagement-token.js";
 import { mintMemoryWriteToken } from "../shared/memory-write-token.js";
 import { mintDispatchToken } from "../shared/dispatch-token.js";
@@ -407,6 +408,9 @@ export async function handler(_event: unknown, _context: Context): Promise<Orche
       // ccr_prep_error path, #650). The row means "dispatch POST failed",
       // not "no session exists": a timed-out POST can follow a session that
       // really started, so a later ok engagement may coexist with it.
+      // One root cause → ONE operator notification for the batch (#932
+      // review): the per-task rows below opt out of appendExecution's
+      // per-row notification, which would e-mail once per agent × skill.
       const batchErrAt = new Date().toISOString();
       for (let i = 0; i < slot.items.length; i++) {
         const item = slot.items[i]!;
@@ -418,8 +422,10 @@ export async function handler(_event: unknown, _context: Context): Promise<Orche
           endedAt: batchErrAt,
           error: `ccr_batch_error[${routineId}]: ${reason.slice(0, 1000)}`,
           ledgerFailureEvent: "ccr-batch-error-ledger-write-failed",
+          notifyOnFailure: false,
         });
       }
+      await notify(dispatchBatchFailureNotification({ routineId, reason, items: slot.items }));
     }
   }
 
@@ -461,6 +467,8 @@ export async function writeDispatchThrowRow(args: {
   endedAt: string;
   error: string;
   ledgerFailureEvent: string;
+  /** false when the caller sends one notification for the whole batch. */
+  notifyOnFailure?: boolean;
 }): Promise<void> {
   const declared = args.declaredProject !== "-" ? args.declaredProject : undefined;
   try {
@@ -475,6 +483,7 @@ export async function writeDispatchThrowRow(args: {
       status: "throw",
       used_credential_types: [],
       error: args.error,
+      notify_on_failure: args.notifyOnFailure,
     });
   } catch (ledgerErr) {
     console.error(JSON.stringify({

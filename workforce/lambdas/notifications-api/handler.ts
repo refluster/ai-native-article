@@ -20,9 +20,11 @@
 
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from "aws-lambda";
 
+import { putCountMetric } from "../shared/cw-metric.js";
 import {
   NOTIFICATIONS_PAGE_DEFAULT,
   NOTIFICATIONS_PAGE_MAX,
+  NOTIFY_METRIC_NAMESPACE,
   countUnread,
   isNotificationId,
   listNotifications,
@@ -98,7 +100,11 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     if (routeKey === "POST /notifications/{id}/read" && id) return await readOne(id);
     return reply(404, { error: "not_found", routeKey });
   } catch (err) {
+    // The 500 envelope means the invocation itself succeeds, so Lambda's
+    // Errors metric never sees this: count it ourselves for
+    // WfNotificationsApiErrorsAlarm (template.yaml).
     console.error(JSON.stringify({ event: "wf_notifications_api_error", routeKey, error: String(err) }));
+    await putCountMetric(NOTIFY_METRIC_NAMESPACE, "WfNotificationsApiErrors", 1);
     return reply(500, { error: "internal_error" });
   }
 }

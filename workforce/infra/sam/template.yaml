@@ -417,6 +417,9 @@ Resources:
                     # Epic-012 Story 4: GET /agents/{slug}/recall emits
                     # WfRecallLatencyMs / WfRecallVintageMismatch via recall().
                     - Workforce/Recall
+                    # #932: shared/notify.ts counts notifier failures
+                    # (WfNotifyFailures, for WfNotifyFailuresAlarm).
+                    - Workforce/Notify
             # Epic-011 Story 5 (#132) — `GET /feed/{post_id}` hydrates
             # post bodies from S3 (`posts/{slug}/{yyyy}/{mm}/{ulid}.md`).
             # No write needed — the feed-post skill (Story 1) writes; the
@@ -1140,6 +1143,17 @@ Resources:
               Resource:
                 - !GetAtt WfTable.Arn
                 - !Sub ${WfTable.Arn}/index/*
+            - Sid: NotificationsApiErrorMetric
+              # The handler answers an unexpected error with a 500 envelope,
+              # so the invocation succeeds and AWS/Lambda Errors never moves;
+              # it counts WfNotificationsApiErrors itself for the alarm below.
+              Effect: Allow
+              Action: cloudwatch:PutMetricData
+              Resource: "*"
+              Condition:
+                StringEquals:
+                  cloudwatch:namespace:
+                    - Workforce/Notify
       Events:
         ListNotifications:
           Type: HttpApi
@@ -1168,16 +1182,45 @@ Resources:
       Tags:
         workforce: !Ref Stage
 
+  # Not AWS/Lambda Errors: the handler returns a 500 envelope instead of
+  # throwing, so that metric would never move. The handler counts its own
+  # 500s (WfNotificationsApiErrors).
   WfNotificationsApiErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub wf-notifications-api-errors-alarm-${Stage}
-      AlarmDescription: !Sub Errors > 0 on wf-notifications-api-${Stage} over 5 minutes.
-      Namespace: AWS/Lambda
-      MetricName: Errors
+      AlarmDescription: !Sub A 500 from wf-notifications-api-${Stage} in the last 5 minutes (WfNotificationsApiErrors).
+      Namespace: Workforce/Notify
+      MetricName: WfNotificationsApiErrors
       Dimensions:
-        - Name: FunctionName
-          Value: !Ref WfNotificationsApiFunction
+        - Name: Stage
+          Value: !Ref Stage
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref WfAlarmTopic
+
+  # #932 review: a notifier that cannot notify must itself be noticed.
+  # shared/notify.ts never throws (the caller's work carries on), so each
+  # failure — the DynamoDB write, the SNS e-mail, the time budget — ticks
+  # WfNotifyFailures from whichever function called it (agents-api, the
+  # orchestrator, wf-podcast). A CloudWatch metric emitted from the code, not a
+  # log metric filter: Lambda's own log groups (/aws/lambda/...) are not
+  # declared in this stack and their names cannot pass the R-N7 *Name lint.
+  WfNotifyFailuresAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub wf-notify-failures-alarm-${Stage}
+      AlarmDescription: !Sub An operator notification could not be written or e-mailed in ${Stage} (wf_notify_failed / wf_notify_email_failed in the caller's log).
+      Namespace: Workforce/Notify
+      MetricName: WfNotifyFailures
+      Dimensions:
+        - Name: Stage
+          Value: !Ref Stage
       Statistic: Sum
       Period: 300
       EvaluationPeriods: 1
@@ -2132,6 +2175,16 @@ Resources:
                 # was only ever loud in CloudWatch.
                 - dynamodb:PutItem
               Resource: !GetAtt WfTable.Arn
+            - Sid: OrchestratorNotifyMetric
+              # shared/notify.ts (#932): every notifier failure ticks
+              # WfNotifyFailures (Workforce/Notify) for WfNotifyFailuresAlarm.
+              Effect: Allow
+              Action: cloudwatch:PutMetricData
+              Resource: "*"
+              Condition:
+                StringEquals:
+                  cloudwatch:namespace:
+                    - Workforce/Notify
             - Sid: OrchestratorNotifyPublish
               # shared/notify.ts (#932): an `error` notification is also
               # e-mailed through the alarm topic (the operator's subscription).
@@ -3027,10 +3080,24 @@ Resources:
               # shared/notify.ts (#932): /podcast/publish records a
               # notification when the queue is stalled. One TransactWriteItems
               # of two conditional Puts (the per-day dedupe claim + the
-              # NOTIFICATION# row) — authorised as dynamodb:PutItem. Nothing else.
+              # NOTIFICATION# row) — authorised as dynamodb:PutItem — and an
+              # UpdateItem on that claim's `email_pending` flag when the e-mail
+              # failed (so a later occurrence that day re-sends). Nothing else.
               Effect: Allow
-              Action: dynamodb:PutItem
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
               Resource: !GetAtt WfTable.Arn
+            - Sid: PodcastNotifyMetric
+              # shared/notify.ts (#932): every notifier failure ticks
+              # WfNotifyFailures (Workforce/Notify) for WfNotifyFailuresAlarm.
+              Effect: Allow
+              Action: cloudwatch:PutMetricData
+              Resource: "*"
+              Condition:
+                StringEquals:
+                  cloudwatch:namespace:
+                    - Workforce/Notify
             - Sid: PodcastNotifyPublish
               # shared/notify.ts (#932): an `error` notification is also
               # e-mailed through the alarm topic (the operator's subscription).
