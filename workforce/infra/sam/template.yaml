@@ -390,6 +390,15 @@ Resources:
               Resource:
                 - !GetAtt WfTable.Arn
                 - !Sub ${WfTable.Arn}/index/*
+            - Sid: AgentsApiNotifyPublish
+              # shared/notify.ts (#932): an `error` notification is also
+              # e-mailed through the alarm topic (the operator's subscription).
+              # POST /agents/{slug}/engagements records a failed CCR run and
+              # appendExecution notifies; the notification rows ride the
+              # PutItem grant above.
+              Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref WfAlarmTopic
             - Sid: AgentsApiPutMalformedMetric
               # Defence-in-depth metric on listProjects' row-shape skip
               # path (FU-NEW-D). The handler emits WfMalformedProjectMeta
@@ -1094,6 +1103,89 @@ Resources:
             Method: POST
             Auth:
               Authorizer: AWS_IAM
+
+  # --- Notifications API (#932) ---------------------------------------------
+  # The operator's notification inbox: GET /notifications, POST
+  # /notifications/{id}/read, POST /notifications/read-all. Its own function
+  # behind the SAME HTTP API for the same reason as rooms-api / feed-likes-api:
+  # wf-agents-api is at Lambda's 20 480-byte resource-policy cap (one
+  # AWS::Lambda::Permission per HttpApi event), so it takes no new routes.
+  # Three events here = three small statements on THIS function's own policy.
+  # All three AWS_IAM: a notification body carries raw error text, so even the
+  # read is operator-only (the console signs with its Identity Pool creds).
+  # The writer is shared/notify.ts, called by agents-api, the orchestrator and
+  # wf-podcast; this function only reads and marks read.
+  WfNotificationsApiFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      FunctionName: !Sub wf-notifications-api-${Stage}
+      CodeUri: ../../lambdas/notifications-api
+      Handler: handler.handler
+      Description: Operator notifications inbox (list, unread count, mark read) behind the agents HTTP API.
+      MemorySize: 256
+      Timeout: 25
+      Policies:
+        - Statement:
+            - Sid: NotificationsTableAccess
+              # Query: GSI3 `NOTIFICATIONS` (the newest-first list) and the
+              # sparse GSI1 `NOTIFICATIONS#UNREAD` (count + read-all).
+              # UpdateItem: set read_at / drop the unread key on one
+              # NOTIFICATION#{id}/META row. Nothing else.
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:UpdateItem
+              Resource:
+                - !GetAtt WfTable.Arn
+                - !Sub ${WfTable.Arn}/index/*
+      Events:
+        ListNotifications:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WfAgentsHttpApi
+            Path: /notifications
+            Method: GET
+            Auth:
+              Authorizer: AWS_IAM
+        ReadNotification:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WfAgentsHttpApi
+            Path: /notifications/{id}/read
+            Method: POST
+            Auth:
+              Authorizer: AWS_IAM
+        ReadAllNotifications:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WfAgentsHttpApi
+            Path: /notifications/read-all
+            Method: POST
+            Auth:
+              Authorizer: AWS_IAM
+      Tags:
+        workforce: !Ref Stage
+
+  WfNotificationsApiErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub wf-notifications-api-errors-alarm-${Stage}
+      AlarmDescription: !Sub Errors > 0 on wf-notifications-api-${Stage} over 5 minutes.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref WfNotificationsApiFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref WfAlarmTopic
 
   WfRoomsApiFunction:
     Type: AWS::Serverless::Function
@@ -2040,6 +2132,14 @@ Resources:
                 # was only ever loud in CloudWatch.
                 - dynamodb:PutItem
               Resource: !GetAtt WfTable.Arn
+            - Sid: OrchestratorNotifyPublish
+              # shared/notify.ts (#932): an `error` notification is also
+              # e-mailed through the alarm topic (the operator's subscription).
+              # The dispatch-failure EXEC throw rows (#650, FU-031) notify via
+              # appendExecution; the notification rows ride the PutItem grant.
+              Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref WfAlarmTopic
             - Sid: OrchestratorGithubSecret
               Effect: Allow
               Action: secretsmanager:GetSecretValue
@@ -2917,8 +3017,27 @@ Resources:
           # of code needed: flip the env var).
           PODCAST_TTS_ENGINE: gemini
           GEMINI_TTS_MODEL: gemini-3.8-flash-tts
+          # Days an uncovered analysis article may wait with nothing in flight
+          # before /podcast/publish calls the queue stalled (stall.ts — the one
+          # copy of the rule; publish.mjs exits 4 on it). ML-041.
+          PODCAST_STALL_DAYS: "4"
       Policies:
         - Statement:
+            - Sid: PodcastNotifyTable
+              # shared/notify.ts (#932): /podcast/publish records a
+              # notification when the queue is stalled. One TransactWriteItems
+              # of two conditional Puts (the per-day dedupe claim + the
+              # NOTIFICATION# row) — authorised as dynamodb:PutItem. Nothing else.
+              Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt WfTable.Arn
+            - Sid: PodcastNotifyPublish
+              # shared/notify.ts (#932): an `error` notification is also
+              # e-mailed through the alarm topic (the operator's subscription).
+              # A stalled queue is an `error` notification.
+              Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref WfAlarmTopic
             - Sid: PodcastPolly
               Effect: Allow
               Action:

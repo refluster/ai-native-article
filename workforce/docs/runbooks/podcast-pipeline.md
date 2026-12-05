@@ -299,10 +299,14 @@ Applied 2026-09-27 (88/88).
 
 ## 6a. When the pipeline run is red with "Podcast queue stalled"
 
-`publish.mjs` exits 4 when an analysis article has had no podcast for
-`PODCAST_STALL_DAYS` (default 4) or more, no row is `script-ready`, `approved`
-or `audio-ready`, and the run published nothing. The publish step itself
-succeeded; the red is about the stage before it (ML-041).
+`publish.mjs` exits 4 when the `stall` verdict returned by `/podcast/publish`
+is `stalled`: an analysis article has had no podcast for `PODCAST_STALL_DAYS`
+(the `wf-podcast` Lambda's env var, default 4) or more, no row is
+`script-ready`, `approved` or `audio-ready`, and the run published nothing.
+The rule lives only in `workforce/lambdas/wf-podcast/stall.ts`; the same
+verdict also raises an `error` operator notification (console + e-mail, once
+per UTC day; `shared/notify.ts`). The publish step itself succeeded; the red is
+about the stage before it (ML-041).
 
 1. Read the latest `podcast-script` runs for Rhys (console → agent → runs). The
    picker's stderr names each article it stepped past and the URL that did not

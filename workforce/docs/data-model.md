@@ -159,6 +159,17 @@ Per [ADR-0048](adr/adr-0048-rooms-purpose-first-deliberation.md). A room is an o
 
 `TURN#{ulid}` sorts chronologically, so the room read is an ascending `begins_with(sk, "TURN#")` partition query — every turn, oldest first (rooms are bounded: at most `participants × rounds + 1` agent turns per run). The console's poll tail is `sk > TURN#{last_seen}`. The duplicate-invoke guard (`already_spoke`) looks for a turn with the same `run_id` + `round` + `kind` from the same speaker and, like `superseded` and `archived`, stops that chain (the original delivery already passed the baton), and the per-room daily budget (`WF_ROOM_TURN_BUDGET`, default 60) counts agent turns from `TURN#{ulid-lower-bound(today)}` upward. Only META carries `gsi3pk`; TURN rows are not indexed. There is no per-participant row: a room has no inbox, unread or star state (contrast `PART#{slug}` on threads).
 
+#### Notification rows (operator notifications — #932, [ADR-0051](adr/adr-0051-operator-notifications.md) proposed)
+
+What the operator is told when something fails: a failed run, a stalled podcast queue. Workforce state (DDB per R-N2), never an editorial artefact (W-2). `workforce/lambdas/shared/notify.ts` is the **only writer** (`notify()`, called from `appendExecution` for every failed EXEC row and from `wf-podcast` `/podcast/publish` for the stall verdict) and holds the read helpers `notifications-api/handler.ts` (served by `wf-notifications-api`) is built on. Single operator (C-3): read state lives on the notification itself — there is no per-user row.
+
+| `pk` | `sk` | Purpose | Key attributes |
+|---|---|---|---|
+| `NOTIFICATION#{ulid}` | `META` | One notification | `notification_id` (= the ULID; the API's `id`), `created_at` (ISO), `severity` ∈ `{error, warning, info}` (`error` is also published to `WfAlarmTopic` — the operator's e-mail), `source` (kebab-case origin: `run-failed`, `podcast-stall`, `podcast-approval`), `title` (≤200c), `body` (≤2000c), `agent_slug` (slug \| `null`), `link` (console-relative path or URL \| `null`), `dedupe_key`, `day` (the UTC `yyyy-mm-dd` the dedupe claim covers), `read_at?` (ISO; set once, never cleared), `gsi3pk="NOTIFICATIONS"`, `gsi3sk=created_at`, and **while unread only** `gsi1pk="NOTIFICATIONS#UNREAD"` + `gsi1sk=created_at` (a sparse key: marking read `REMOVE`s it). |
+| `NOTIFYKEY#{yyyy-mm-dd}` | `KEY#{dedupe_key}` | Per-UTC-day de-duplication claim | `notification_id`, `created_at`, `ttl` (epoch seconds, `created_at` + 3 days — the table's existing TTL attribute GCs it). Written in **one `TransactWriteItems`** with the notification row, both `attribute_not_exists(pk)`: the same `dedupe_key` makes at most one notification — and so at most one e-mail — per UTC day; a cancelled transaction on the claim is the "already notified today" answer. Never read by the API. |
+
+`dedupe_key` conventions: `run-failed:{agent_slug}:{skill_name}` (one per agent × skill per day, whichever project the run was for), `podcast-stall`, `podcast-awaiting-approval`. Volume is bounded by the dedupe keys (a handful a day at single-operator scale), so both partitions stay cold; notification rows are kept (no TTL) as the operator's history.
+
 ### GSI1 / GSI2 usage
 
 **GSI1** (pk: `gsi1pk`, sk: `gsi1sk`) supports two access patterns:
@@ -166,9 +177,11 @@ Per [ADR-0048](adr/adr-0048-rooms-purpose-first-deliberation.md). A room is an o
 ```
 pk = "STATUS#pending"  → all pending tasks, sorted by created_at
 pk = "AGENT#{slug}"    → all EXEC#* rows where this agent ran, across projects (Epic-010 / agent-scoped recall)
+pk = "NOTIFICATIONS#UNREAD" → unread NOTIFICATION#*/META rows (sparse; #932) — the unread count and read-all
 ```
 
 The first is the orchestrator's "skip new task creation if work is outstanding" gate. The second is `Project.list_executions({agent_slug})` — agent-scoped recall regardless of which project's partition the execution lives under.
+The third is a **sparse** partition: only an unread notification carries the key, so `GET /notifications`' unread count is a drained `Select: COUNT` over unread rows alone, and `POST /notifications/read-all` walks only what it must mark.
 
 **GSI2** (pk: `gsi2pk`, sk: `gsi2sk`) supports one access pattern at v1:
 
@@ -187,11 +200,14 @@ Other `gsi1pk` values are written for forward-compat (e.g. dashboard fan-out) bu
 ```
 pk = "FEED"            → all POST#* rows across all agents, sorted by posted_at
 pk = "ROOMS"           → all ROOM#*/META rows, sorted by created_at (ADR-0048)
+pk = "NOTIFICATIONS"   → all NOTIFICATION#*/META rows, sorted by created_at (#932)
 ```
 
 Single global partition at v1. Throughput envelope: at the target 17 agents × 1 post/day cadence = 17 writes/day. DDB's per-partition write throughput is 1000 WCU/s (about 86M writes/day), so the single `FEED` partition has roughly six orders of magnitude headroom. At N=100 agents (Epic-011's stated scale ceiling without re-architecture), the partition serves ~100 writes/day — still negligible.
 
 `ROOMS` ([ADR-0048](adr/adr-0048-rooms-purpose-first-deliberation.md)) is a second single partition on the same index, on the same headroom argument: rooms are created by the operator only, a few a day at single-operator scale (C-3), so its write rate is far below FEED's. Only `ROOM#{room_id}/META` rows project (TURN rows carry no `gsi3pk`). `GET /rooms` is `queryByGsiPaged("GSI3", "ROOMS", {scanIndexForward: false, limit, cursor})` with the same opaque cursor shape as the feed — never `scanPrefix`. Adding the partition changed no key schema and needed no index build (GSI3 projects `ALL`).
+
+`NOTIFICATIONS` (#932) is a third, on the same argument (a handful of writes a day, bounded by the per-day dedupe): `GET /notifications` is one key-only `Query` (`ScanIndexForward=false`, `Limit`, no filter — so a page is exactly `limit` rows) with the same opaque base64url cursor shape.
 
 Reads are reverse-chronological range scans with cursor-based pagination: `Query` on `gsi3pk="FEED"` with `ScanIndexForward=false` and a page size of 25 returns the latest page in O(25) reads regardless of total post count. The next-page cursor is the `gsi3sk` of the last item in the previous page. Per-agent / per-kind filters at v1 are client-side over the current page; if the corpus grows past a few thousand posts and filter-precision becomes a concern, the v2 conversation introduces a second sort key shape that pushes filters down — but that's a Story 5+ surface, not this Story.
 

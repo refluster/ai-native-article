@@ -12,6 +12,11 @@ import {
 } from "@aws-sdk/client-polly";
 import { SecretsManagerClient, GetSecretValueCommand } from "@aws-sdk/client-secrets-manager";
 
+// The operator-notification writer (shared/notify.ts) is covered on its own;
+// here it is a spy so the handler needs no DynamoDB.
+const notifySpy = vi.fn(async (..._a: unknown[]) => ({ status: "created" as const, id: "x", emailed: false }));
+vi.mock("../shared/notify.js", () => ({ notify: (...a: unknown[]) => notifySpy(...a) }));
+
 const s3Mock = mockClient(S3Client);
 const pollyMock = mockClient(PollyClient);
 const smMock = mockClient(SecretsManagerClient);
@@ -351,5 +356,48 @@ describe("wf-podcast audio-key ownership", () => {
     heads["podcast/audio/k2.mp3"] = {};
     pages = [page("p2", status("approved"))];
     expect((await finalize("p2", "k2")).status).toBe(500);
+  });
+});
+
+describe("wf-podcast publish: the stall verdict", () => {
+  const analysis = (id: string, created: string, extra: Record<string, unknown> = {}) => ({
+    ...page(id, extra),
+    created_time: created,
+    properties: {
+      ...page(id).properties,
+      Type: { type: "select", select: { name: "analysis" } },
+      Status: { type: "select", select: { name: "published" } },
+      SourceURLs: rt("https://example.com/src"),
+      ...extra,
+    },
+  });
+
+  beforeEach(() => notifySpy.mockClear());
+
+  it("returns the verdict and raises one error notification when the queue is stalled", async () => {
+    pages = [analysis("3e3d0f0b-e61e-8101-aaaa-a1a1a1a1a1a1", "2020-01-01T00:00:00Z")];
+    const r = await post("/podcast/publish");
+    expect(r.status).toBe(200);
+    expect(r.json.stall).toMatchObject({ state: "stalled", stall_days: 4 });
+    expect(r.json.backlog.uncovered).toBe(1);
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(notifySpy.mock.calls[0]![0]).toMatchObject({ severity: "error", source: "podcast-stall", dedupe_key: "podcast-stall" });
+  });
+
+  it("notifies info, not error, while scripts wait for approval", async () => {
+    pages = [
+      analysis("3e3d0f0b-e61e-8101-aaaa-a1a1a1a1a1a1", "2020-01-01T00:00:00Z"),
+      page("3e3d0f0b-e61e-8102-bbbb-b2b2b2b2b2b2", status("script-ready")),
+    ];
+    const r = await post("/podcast/publish");
+    expect(r.json.stall.state).toBe("awaiting-approval");
+    expect(notifySpy.mock.calls[0]![0]).toMatchObject({ severity: "info", source: "podcast-approval" });
+  });
+
+  it("stays quiet on a healthy queue", async () => {
+    pages = [analysis("3e3d0f0b-e61e-8101-aaaa-a1a1a1a1a1a1", new Date().toISOString())];
+    const r = await post("/podcast/publish");
+    expect(r.json.stall.state).toBe("ok");
+    expect(notifySpy).not.toHaveBeenCalled();
   });
 });

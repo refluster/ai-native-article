@@ -15,6 +15,11 @@ import {
 } from "@aws-sdk/client-s3";
 import { SecretsManagerClient, GetSecretValueCommand } from "@aws-sdk/client-secrets-manager";
 
+// The operator-notification writer (shared/notify.ts) is covered on its own;
+// here it is a spy so the handler needs no DynamoDB.
+const notifySpy = vi.fn(async (..._a: unknown[]) => ({ status: "created" as const, id: "x", emailed: false }));
+vi.mock("../shared/notify.js", () => ({ notify: (...a: unknown[]) => notifySpy(...a) }));
+
 const s3Mock = mockClient(S3Client);
 const smMock = mockClient(SecretsManagerClient);
 const store = new Map<string, Buffer>();

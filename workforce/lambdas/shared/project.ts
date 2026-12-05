@@ -53,6 +53,7 @@ import {
 } from "./ddb.js";
 import { getSecret } from "./secrets.js";
 import { isIsoTimestamp } from "./timestamp.js";
+import { isFailedRunStatus, notify, runFailureNotification } from "./notify.js";
 import type { AgentSlug } from "./agent.js";
 
 const STAGE = process.env.STAGE ?? "dev";
@@ -497,6 +498,11 @@ export interface AppendExecutionInput {
   embedding_model_id?: string;
   embedding_dim?: number;
   embedding_status?: EmbeddingStatus;
+  /** A failed run (`throw` / `failed_artefact_redaction`) notifies the
+   *  operator (shared/notify.ts; one per agent × skill per UTC day) unless
+   *  this is `false`. Only for a caller whose operator is already watching
+   *  the result synchronously (tools-api). */
+  notify_on_failure?: boolean;
 }
 
 /**
@@ -588,6 +594,13 @@ export async function appendExecution(input: AppendExecutionInput): Promise<Exec
     embedding_status: input.embedding_status,
   };
   await putItem(row);
+  // Every recorded run outcome passes through here, so this is the one place
+  // a failed run is turned into an operator notification (#932). After the
+  // put: the ledger row stands even when notifying fails, and notify never
+  // throws.
+  if (isFailedRunStatus(row.status) && input.notify_on_failure !== false) {
+    await notify(runFailureNotification(row));
+  }
   return row;
 }
 

@@ -24,6 +24,14 @@ vi.mock("./secrets.js", () => ({
   getSecret: vi.fn(),
 }));
 
+// The notification writer (#932): a spy, so appendExecution's failed-run hook
+// is observable; the pure input builder stays real.
+const notifySpy = vi.fn(async (..._a: unknown[]) => ({ status: "created" as const, id: "x", emailed: true }));
+vi.mock("./notify.js", async () => {
+  const real = await vi.importActual<typeof import("./notify.js")>("./notify.js");
+  return { ...real, notify: (...a: unknown[]) => notifySpy(...a) };
+});
+
 // CloudWatch capture — getCredential() emits WfLegacyCredentialReads on
 // every fallback hit (Story 2-B / #91). The mock collects batches and
 // the per-tier tests below assert on Namespace + Dimensions.
@@ -500,6 +508,51 @@ describe("listExecutions", () => {
 });
 
 // --- appendExecution: embedding sidecar (Story 4) -------------------------
+
+describe("appendExecution — failed-run notification (#932)", () => {
+  let alpha: ProjectId;
+  beforeEach(async () => {
+    notifySpy.mockClear();
+    alpha = project.asProjectId("alpha");
+    await project.create({ project_id: alpha, owner_agent: "_operator" });
+  });
+  const run = (status: "ok" | "throw" | "skipped" | "failed_artefact_redaction" | "dispatched", extra = {}) => ({
+    project_id: alpha,
+    agent_slug: "rhys" as const,
+    exec_ulid: "01N",
+    skill_name: "podcast-script",
+    skill_version: "1.0.0",
+    started_at: "2026-12-05T00:00:00.000Z",
+    ended_at: "2026-12-05T00:00:01.000Z",
+    status,
+    error: "citation guard: HEAD 403",
+    ...extra,
+  });
+
+  it("notifies once per failed row, naming agent, skill and error", async () => {
+    await project.appendExecution(run("throw"));
+    await project.appendExecution(run("failed_artefact_redaction"));
+    expect(notifySpy).toHaveBeenCalledTimes(2);
+    expect(notifySpy.mock.calls[0]![0]).toMatchObject({
+      severity: "error", agent_slug: "rhys", dedupe_key: "run-failed:rhys:podcast-script",
+    });
+    expect((notifySpy.mock.calls[0]![0] as { body: string }).body).toContain("citation guard: HEAD 403");
+  });
+
+  it("stays quiet for ok / skipped / dispatched rows and when the caller opts out", async () => {
+    await project.appendExecution(run("ok"));
+    await project.appendExecution(run("skipped"));
+    await project.appendExecution(run("dispatched"));
+    await project.appendExecution(run("throw", { notify_on_failure: false }));
+    expect(notifySpy).not.toHaveBeenCalled();
+  });
+
+  it("writes the ledger row before notifying, so the row stands either way", async () => {
+    notifySpy.mockImplementationOnce(async () => ({ status: "failed" as never, id: "x", emailed: false }));
+    const row = await project.appendExecution(run("throw"));
+    expect(store.get(key(row.pk, row.sk))).toBeDefined();
+  });
+});
 
 describe("appendExecution — embedding sidecar (Story 4)", () => {
   let alpha: ProjectId;
