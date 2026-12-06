@@ -44,6 +44,7 @@ import { matchesNow } from "../shared/cron-match.js";
 import { findRecentPRs } from "../shared/github.js";
 import { fireCcrRoutine, routineIdFromSpec, type CcrFireTask } from "../shared/ccr-fire.js";
 import { appendExecution, asProjectId, getCredential, selfProjectId, type ProjectId } from "../shared/project.js";
+import { dispatchBatchFailureNotification, notify, prepFailureNotification } from "../shared/notify.js";
 import { mintEngagementToken } from "../shared/engagement-token.js";
 import { mintMemoryWriteToken } from "../shared/memory-write-token.js";
 import { mintDispatchToken } from "../shared/dispatch-token.js";
@@ -140,6 +141,9 @@ export async function handler(_event: unknown, _context: Context): Promise<Orche
   const dispatched: OrchestratorResult["dispatched"] = [];
   const skipped: OrchestratorResult["skipped"] = [];
   const ccrBatchByRoutine = new Map<string, CcrBatchSlot>();
+  // Bindings this tick could not prepare: one operator notification for all of
+  // them after the scan (#932 review), not one per EXEC row.
+  const prepFailures: Array<{ slug: string; skill: string; reason: string }> = [];
 
   // ADR-0005 item 5: mint ONE short-lived engagement-write token for this
   // fire and inject it into every CCR task, so the routine can record one
@@ -306,6 +310,7 @@ export async function handler(_event: unknown, _context: Context): Promise<Orche
           console.error(JSON.stringify({ event: "ccr-prep-error", slug: agent.slug, skill: binding.skill, reason }));
           skipped.push({ slug: agent.slug, binding_idx: i, skill: binding.skill, reason: `ccr_prep_error: ${reason.slice(0, 200)}` });
           await releaseHeldSlot(held);
+          prepFailures.push({ slug: agent.slug, skill: binding.skill, reason });
           // C-4 (#650): `skipped[]` is Lambda-invocation-local — visible only
           // in CloudWatch, not on the agent's Track Record or
           // GET /agents/{slug}/executions. A prep failure is still an
@@ -328,6 +333,8 @@ export async function handler(_event: unknown, _context: Context): Promise<Orche
               status: "throw",
               used_credential_types: [],
               error: reason.slice(0, 1000),
+              // The tick raises ONE notification for all prep failures below.
+              notify_on_failure: false,
             });
           } catch (ledgerErr) {
             console.error(JSON.stringify({
@@ -341,6 +348,9 @@ export async function handler(_event: unknown, _context: Context): Promise<Orche
       }
     }
   } while (cursor);
+
+  // notify never throws and is time-bounded; the batches below still fire.
+  if (prepFailures.length > 0) await notify(prepFailureNotification(prepFailures));
 
   // Flush per-routine CCR batches. One POST per routine_id with all
   // its collected tasks. A successful batch promotes every item to
@@ -407,6 +417,9 @@ export async function handler(_event: unknown, _context: Context): Promise<Orche
       // ccr_prep_error path, #650). The row means "dispatch POST failed",
       // not "no session exists": a timed-out POST can follow a session that
       // really started, so a later ok engagement may coexist with it.
+      // One root cause → ONE operator notification for the batch (#932
+      // review): the per-task rows below opt out of appendExecution's
+      // per-row notification, which would e-mail once per agent × skill.
       const batchErrAt = new Date().toISOString();
       for (let i = 0; i < slot.items.length; i++) {
         const item = slot.items[i]!;
@@ -418,8 +431,10 @@ export async function handler(_event: unknown, _context: Context): Promise<Orche
           endedAt: batchErrAt,
           error: `ccr_batch_error[${routineId}]: ${reason.slice(0, 1000)}`,
           ledgerFailureEvent: "ccr-batch-error-ledger-write-failed",
+          notifyOnFailure: false,
         });
       }
+      await notify(dispatchBatchFailureNotification({ routineId, reason, items: slot.items }));
     }
   }
 
@@ -461,6 +476,8 @@ export async function writeDispatchThrowRow(args: {
   endedAt: string;
   error: string;
   ledgerFailureEvent: string;
+  /** false when the caller sends one notification for the whole batch. */
+  notifyOnFailure?: boolean;
 }): Promise<void> {
   const declared = args.declaredProject !== "-" ? args.declaredProject : undefined;
   try {
@@ -475,6 +492,7 @@ export async function writeDispatchThrowRow(args: {
       status: "throw",
       used_credential_types: [],
       error: args.error,
+      notify_on_failure: args.notifyOnFailure,
     });
   } catch (ledgerErr) {
     console.error(JSON.stringify({

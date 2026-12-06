@@ -13,34 +13,31 @@
 // Usage:
 //   aws-vault exec <profile> -- node workforce/skills/podcast-publish/publish.mjs
 //
-// After a successful publish it reads the `backlog` the route returns and exits
-// 4 when the queue is stalled: analysis articles have waited PODCAST_STALL_DAYS
-// or more with no script in flight and nothing published this run
-// (scripts/lib/podcast-stall.mjs; ML-041). The publish itself has already
-// happened and stands. Scripts waiting for approval are printed as a notice.
+// After a successful publish it reads the `stall` verdict the route returns
+// and exits 4 when the queue is stalled: analysis articles have waited the
+// Lambda's PODCAST_STALL_DAYS (default 4) or more with no script in flight and
+// nothing published this run (ML-041). The rule itself lives in ONE place,
+// workforce/lambdas/wf-podcast/stall.ts — the same verdict raises the operator
+// notification there — so this script only reads it. The publish itself has
+// already happened and stands. Scripts waiting for approval are printed as a
+// warning. A response with no verdict means the deployed Lambda predates it
+// (the window between merge and the data-plane deploy): that exits 3, loud,
+// rather than passing unchecked.
 //
-// Env: WF_PODCAST_API_BASE (default prod execute-api), AWS_REGION (us-west-2),
-// PODCAST_STALL_DAYS (default 4).
+// Env: WF_PODCAST_API_BASE (default prod execute-api), AWS_REGION (us-west-2).
 //
 // Exit codes: 0 published (JSON carries published[] + feedUrl), 1 missing
 // creds or bad env, 2 Lambda 4xx, 3 Lambda 5xx / network / unreadable response
+// / no stall verdict in the response
 // (fail loud), 4 published but the queue is stalled.
 
 import { spawnSync } from "node:child_process";
-
-import { podcastStallVerdict } from "../../../scripts/lib/podcast-stall.mjs";
 
 const API_BASE = (
   process.env.WF_PODCAST_API_BASE ??
   "https://sjhikazsf9.execute-api.us-west-2.amazonaws.com/prod"
 ).replace(/\/+$/, "");
 const REGION = process.env.AWS_REGION ?? "us-west-2";
-
-const STALL_DAYS = Number(process.env.PODCAST_STALL_DAYS || 4);
-if (!Number.isInteger(STALL_DAYS) || STALL_DAYS < 1) {
-  console.error(`publish.mjs: PODCAST_STALL_DAYS must be a positive integer (got "${process.env.PODCAST_STALL_DAYS}")`);
-  process.exit(1);
-}
 
 const { AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN } = process.env;
 if (!AWS_ACCESS_KEY_ID || !AWS_SECRET_ACCESS_KEY) {
@@ -71,15 +68,23 @@ if (status >= 200 && status < 300) {
     console.error(`publish.mjs: HTTP ${status} but the response is not JSON (${err.message})`);
     process.exit(3);
   }
-  const verdict = podcastStallVerdict(body.backlog, {
-    publishedCount: Array.isArray(body.published) ? body.published.length : 0,
-    stallDays: STALL_DAYS,
-  });
+  const verdict = body.stall;
+  const known = new Set(["ok", "awaiting-approval", "stalled"]);
+  if (!verdict || typeof verdict !== "object" || !known.has(verdict.state)) {
+    // The deployed wf-podcast predates the stall verdict (the rule lives only
+    // in the Lambda, so there is nothing to compute here). Fail loud: the
+    // publish stands, but the stall check did not run.
+    console.error(
+      "::error title=Podcast queue::the publish response carries no stall verdict — the deployed wf-podcast Lambda " +
+        "predates it (deploy the data plane: deploy-workforce-data-plane.yml). The publish itself succeeded; " +
+        "the stall check did not run.",
+    );
+    process.exit(3);
+  }
   if (verdict.state === "stalled") {
     console.error(`::error title=Podcast queue stalled::${verdict.message}`);
     process.exit(4);
   }
-  // `unknown` = a Lambda deployed before the backlog field; say so rather than pass silently.
   const level = verdict.state === "ok" ? "notice" : "warning";
   console.error(`::${level} title=Podcast queue::${verdict.message}`);
   process.exit(0);

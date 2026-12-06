@@ -12,6 +12,11 @@ import {
 } from "@aws-sdk/client-polly";
 import { SecretsManagerClient, GetSecretValueCommand } from "@aws-sdk/client-secrets-manager";
 
+// The operator-notification writer (shared/notify.ts) is covered on its own;
+// here it is a spy so the handler needs no DynamoDB.
+const notifySpy = vi.fn(async (..._a: unknown[]) => ({ status: "created" as const, id: "x", emailed: false }));
+vi.mock("../shared/notify.js", () => ({ notify: (...a: unknown[]) => notifySpy(...a) }));
+
 const s3Mock = mockClient(S3Client);
 const pollyMock = mockClient(PollyClient);
 const smMock = mockClient(SecretsManagerClient);
@@ -351,5 +356,75 @@ describe("wf-podcast audio-key ownership", () => {
     heads["podcast/audio/k2.mp3"] = {};
     pages = [page("p2", status("approved"))];
     expect((await finalize("p2", "k2")).status).toBe(500);
+  });
+});
+
+describe("wf-podcast publish: the stall verdict", () => {
+  const analysis = (id: string, created: string, extra: Record<string, unknown> = {}) => ({
+    ...page(id, extra),
+    created_time: created,
+    properties: {
+      ...page(id).properties,
+      Type: { type: "select", select: { name: "analysis" } },
+      Status: { type: "select", select: { name: "published" } },
+      SourceURLs: rt("https://example.com/src"),
+      ...extra,
+    },
+  });
+
+  beforeEach(() => notifySpy.mockClear());
+
+  it("returns the verdict and raises one error notification when the queue is stalled", async () => {
+    pages = [analysis("3e3d0f0b-e61e-8101-aaaa-a1a1a1a1a1a1", "2020-01-01T00:00:00Z")];
+    const r = await post("/podcast/publish");
+    expect(r.status).toBe(200);
+    // An empty feed: the last publish is unknown, which counts as not recent.
+    expect(r.json.stall).toMatchObject({ state: "stalled", stall_days: 4, days_since_last_publish: null });
+    expect(r.json.backlog.uncovered).toBe(1);
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(notifySpy.mock.calls[0]![0]).toMatchObject({ severity: "error", source: "podcast-stall", dedupe_key: "podcast-stall" });
+  });
+
+  // An episode already in the feed, dated `daysAgo` days back (no prior feed,
+  // so its pubDate is its PublishedAt).
+  const shipped = (daysAgo: number) =>
+    page("3e3d0f0b-e61e-8109-eeee-e9e9e9e9e9e9", {
+      ...status("published"),
+      ...audio("https://cdn.example/podcast/audio/e9e9e9e9e9e9.mp3"),
+      PublishedAt: { type: "date", date: { start: new Date(Date.now() - daysAgo * 86_400_000).toISOString().slice(0, 10) } },
+    });
+
+  it("is not stalled the run after an episode shipped (the 2026-12-05 false red)", async () => {
+    pages = [analysis("3e3d0f0b-e61e-8101-aaaa-a1a1a1a1a1a1", "2020-01-01T00:00:00Z"), shipped(1)];
+    const r = await post("/podcast/publish");
+    expect(r.json.published).toEqual([]);
+    expect(r.json.stall.state).toBe("ok");
+    expect(r.json.stall.days_since_last_publish).toBeLessThanOrEqual(1);
+    expect(notifySpy).not.toHaveBeenCalled();
+  });
+
+  it("is stalled when the newest episode in the feed is older than stall_days", async () => {
+    pages = [analysis("3e3d0f0b-e61e-8101-aaaa-a1a1a1a1a1a1", "2020-01-01T00:00:00Z"), shipped(18)];
+    const r = await post("/podcast/publish");
+    expect(r.json.stall.state).toBe("stalled");
+    expect(r.json.stall.days_since_last_publish).toBeGreaterThanOrEqual(17);
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("notifies info, not error, while scripts wait for approval", async () => {
+    pages = [
+      analysis("3e3d0f0b-e61e-8101-aaaa-a1a1a1a1a1a1", "2020-01-01T00:00:00Z"),
+      page("3e3d0f0b-e61e-8102-bbbb-b2b2b2b2b2b2", status("script-ready")),
+    ];
+    const r = await post("/podcast/publish");
+    expect(r.json.stall.state).toBe("awaiting-approval");
+    expect(notifySpy.mock.calls[0]![0]).toMatchObject({ severity: "info", source: "podcast-approval" });
+  });
+
+  it("stays quiet on a healthy queue", async () => {
+    pages = [analysis("3e3d0f0b-e61e-8101-aaaa-a1a1a1a1a1a1", new Date().toISOString())];
+    const r = await post("/podcast/publish");
+    expect(r.json.stall.state).toBe("ok");
+    expect(notifySpy).not.toHaveBeenCalled();
   });
 });

@@ -51,6 +51,8 @@ tags:
   - name: boards
   - name: rooms
     description: Purpose-first deliberation rooms (adr-0048). These routes are served by the wf-rooms-api Lambda behind this same HTTP API — not by wf-agents-api, whose resource policy is at Lambda's 20 KB cap — and are documented here because this spec covers the one API.
+  - name: notifications
+    description: Operator notifications (#932) — failed runs and a stalled podcast queue. Served by the wf-notifications-api Lambda behind this same HTTP API (wf-agents-api is at Lambda's 20 KB resource-policy cap). All three routes are SigV4/AWS_IAM, the read included, because a notification body carries raw error text. Single operator (C-3) — read state is on the notification itself.
   - name: meta
 components:
   securitySchemes:
@@ -927,6 +929,36 @@ paths:
         "400": { description: 'missing_agent_slug / invalid_liked' }
         "404": { description: 'like_rejected — post_not_found' }
         "422": { description: 'like_rejected — self_like / post_hidden' }
+  /notifications:
+    get:
+      tags: [notifications]
+      summary: Operator notifications, newest first, with the unread count
+      security: [{ sigv4: [] }]
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { name: cursor, in: query, required: false, schema: { type: string }, description: 'Opaque next_cursor from the previous page.' }
+      responses:
+        "200":
+          description: 'OK — { notifications: [{ id, created_at, severity: error|warning|info, source, title, body, agent_slug|null, link|null, read_at|null }], unread, next_cursor|null }. unread is counted on an index and is eventually consistent: right after a mark-read it can still include that notification for a moment.'
+        "400": { description: 'invalid_limit / invalid_cursor' }
+        "403": { description: 'forbidden — no IAM principal' }
+  /notifications/{id}/read:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [notifications]
+      summary: Mark one notification read (idempotent — a repeat returns the first read_at)
+      security: [{ sigv4: [] }]
+      responses:
+        "200": { description: 'OK — { id, read_at }' }
+        "404": { description: 'not_found' }
+  /notifications/read-all:
+    post:
+      tags: [notifications]
+      summary: Mark every unread notification read
+      security: [{ sigv4: [] }]
+      responses:
+        "200": { description: 'OK — { marked } (how many this call marked)' }
   /threads:
     get:
       tags: [threads]
