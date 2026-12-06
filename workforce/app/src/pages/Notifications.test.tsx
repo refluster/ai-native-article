@@ -22,13 +22,17 @@ vi.mock('../lib/notifications', async (importOriginal) => {
   };
 });
 
+vi.mock('../lib/auth', () => ({ signIn: vi.fn().mockResolvedValue(undefined) }));
+
 // WorkforceLayout pulls the whole nav (search, auth, manifest loads); the
 // page's own markup is what's under test.
 vi.mock('../components/WorkforceLayout', () => ({
   default: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 
+import { signIn } from '../lib/auth';
 import {
+  NotificationsError,
   announceNotificationsChanged,
   fetchNotifications,
   markAllNotificationsRead,
@@ -41,6 +45,17 @@ const mFetch = vi.mocked(fetchNotifications);
 const mRead = vi.mocked(markNotificationRead);
 const mReadAll = vi.mocked(markAllNotificationsRead);
 const mAnnounce = vi.mocked(announceNotificationsChanged);
+const mSignIn = vi.mocked(signIn);
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 const ERR: WorkforceNotification = {
   id: 'n1',
@@ -89,6 +104,7 @@ beforeEach(() => {
   mRead.mockReset();
   mReadAll.mockReset();
   mAnnounce.mockReset();
+  mSignIn.mockClear();
 });
 afterEach(cleanup);
 
@@ -138,7 +154,8 @@ describe('Notifications page', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Mark read: article-level2 run threw' }));
     await screen.findByRole('article', { name: 'Error: article-level2 run threw' });
     expect(mRead).toHaveBeenCalledWith('n1');
-    expect(mAnnounce).toHaveBeenCalledTimes(1);
+    // The bell gets the count the page knows, not a re-read.
+    expect(mAnnounce).toHaveBeenCalledWith(1);
     expect(screen.getByText('1 unread')).toBeInTheDocument();
   });
 
@@ -149,8 +166,54 @@ describe('Notifications page', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Mark all read' }));
     await screen.findByText('0 unread');
     expect(screen.queryAllByRole('button', { name: /^Mark read/ })).toHaveLength(0);
-    expect(mAnnounce).toHaveBeenCalledTimes(1);
+    expect(mAnnounce).toHaveBeenCalledWith(0);
+    expect(mFetch).toHaveBeenCalledTimes(1); // no reload when marked <= known
     expect(screen.getByRole('button', { name: 'Mark all read' })).toBeDisabled();
+  });
+
+  it('drops a row the API reports as expired (404 not_found) and says so', async () => {
+    mFetch.mockResolvedValue({ notifications: [ERR, WARN], unread: 2, next_cursor: null });
+    mRead.mockRejectedValue(new NotificationsError('gone', 'agents-api POST /notifications/n1/read → 404 · not_found', 404));
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Mark read: article-level2 run threw' }));
+    expect(await screen.findByText(/had already expired and was removed/)).toBeInTheDocument();
+    expect(screen.queryByText('article-level2 run threw')).toBeNull();
+    expect(screen.getByText('1 unread')).toBeInTheDocument();
+    expect(mAnnounce).toHaveBeenCalledWith(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('mark all read: reloads and tells the operator when more were marked than it knew of', async () => {
+    const NEW = { ...ERR, id: 'n0', title: 'Fresh failure', created_at: '2026-12-05T11:00:00Z' };
+    mFetch
+      .mockResolvedValueOnce({ notifications: [ERR, WARN], unread: 2, next_cursor: null })
+      .mockResolvedValueOnce({
+        notifications: [
+          { ...NEW, read_at: '2026-12-05T12:00:00Z' },
+          { ...ERR, read_at: '2026-12-05T12:00:00Z' },
+          { ...WARN, read_at: '2026-12-05T12:00:00Z' },
+        ],
+        unread: 0,
+        next_cursor: null,
+      });
+    mReadAll.mockResolvedValue(3);
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Mark all read' }));
+    expect(await screen.findByText('1 new notification arrived and was also marked read.')).toBeInTheDocument();
+    expect(await screen.findByText('Fresh failure')).toBeInTheDocument();
+    expect(mFetch).toHaveBeenCalledTimes(2);
+    expect(mAnnounce).toHaveBeenCalledWith(0);
+  });
+
+  it('surfaces a failed mark-all and leaves rows unread', async () => {
+    mFetch.mockResolvedValue({ notifications: [ERR, WARN], unread: 2, next_cursor: null });
+    mReadAll.mockRejectedValue(new Error('agents-api POST /notifications/read-all → 500'));
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Mark all read' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not mark all notifications read: agents-api POST /notifications/read-all → 500');
+    expect(screen.getAllByRole('button', { name: /^Mark read/ })).toHaveLength(2);
+    expect(screen.getByText('2 unread')).toBeInTheDocument();
+    expect(mAnnounce).not.toHaveBeenCalled();
   });
 
   it('surfaces a failed mark-read instead of pretending it worked', async () => {
@@ -172,6 +235,77 @@ describe('Notifications page', () => {
     await screen.findByText('Podcast queue stalled');
     expect(mFetch).toHaveBeenLastCalledWith({ limit: 50, cursor: 'c2' });
     expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+  });
+
+  it('keeps the rows and shows an inline error when load more fails', async () => {
+    mFetch
+      .mockResolvedValueOnce({ notifications: [ERR], unread: 1, next_cursor: 'c2' })
+      .mockRejectedValueOnce(new Error('agents-api GET /notifications → 502'));
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load older notifications: agents-api GET /notifications → 502');
+    expect(screen.getByText('article-level2 run threw')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Load more' })).toBeEnabled();
+  });
+
+  it('load more does not raise a locally lower unread count when it adds no rows', async () => {
+    mFetch
+      .mockResolvedValueOnce({ notifications: [ERR, WARN], unread: 2, next_cursor: 'c2' })
+      .mockResolvedValueOnce({ notifications: [WARN], unread: 2, next_cursor: null }); // stale GSI, duplicate row
+    mRead.mockResolvedValue({ id: 'n1', read_at: '2026-12-05T12:00:00Z' });
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Mark read: article-level2 run threw' }));
+    await screen.findByText('1 unread');
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull());
+    expect(screen.getByText('1 unread')).toBeInTheDocument();
+  });
+
+  it('drops a load-more result that lands after the list was reloaded', async () => {
+    const OLD = { ...INFO, id: 'old', title: 'Stale page row', read_at: null };
+    const more = deferred<Awaited<ReturnType<typeof fetchNotifications>>>();
+    mFetch
+      .mockResolvedValueOnce({ notifications: [ERR], unread: 1, next_cursor: 'c2' })
+      .mockReturnValueOnce(more.promise)
+      .mockResolvedValueOnce({ notifications: [{ ...ERR, read_at: 'T' }], unread: 0, next_cursor: null });
+    mReadAll.mockResolvedValue(5); // more than known → reload
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mark all read' }));
+    await screen.findByText(/4 new notifications arrived/);
+    await screen.findByRole('article', { name: 'Error: article-level2 run threw' });
+    more.resolve({ notifications: [OLD], unread: 9, next_cursor: 'c3' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByText('Stale page row')).toBeNull();
+    expect(screen.getByText('0 unread')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+  });
+
+  it('renders an off-contract 200 body as the error panel, not an empty list', async () => {
+    const real = await vi.importActual<typeof import('../lib/notifications')>('../lib/notifications');
+    mFetch.mockImplementation(async () => real.parseNotificationsPage({ items: [], total: 0 }));
+    renderPage();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Could not load notifications');
+    expect(alert).toHaveTextContent('no `notifications` array');
+    expect(screen.queryByText('No notifications')).toBeNull();
+  });
+
+  it('offers sign-in when the operator session has expired', async () => {
+    mFetch.mockRejectedValue(new NotificationsError('auth', 'Your operator session has expired — sign in again.'));
+    renderPage();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Session expired');
+    fireEvent.click(within(alert).getByRole('button', { name: 'Sign in again' }));
+    expect(mSignIn).toHaveBeenCalledWith('/notifications');
+    expect(within(alert).getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+  });
+
+  it('does not offer sign-in for an ordinary failure', async () => {
+    mFetch.mockRejectedValue(new NotificationsError('http', 'agents-api GET /notifications → 500', 500));
+    renderPage();
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).queryByRole('button', { name: 'Sign in again' })).toBeNull();
   });
 
   it('shows "No notifications" only when the API returns zero rows', async () => {

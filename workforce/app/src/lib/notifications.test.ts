@@ -23,7 +23,12 @@ import { signedFetch } from '../lib/sigv4';
 import {
   NOT_CONFIGURED_MESSAGE,
   NOTIFICATIONS_CHANGED_EVENT,
+  NotificationsError,
+  UNREAD_CACHE_MS,
   announceNotificationsChanged,
+  cachedUnread,
+  loadUnreadState,
+  resetUnreadCache,
   appendPage,
   classifyLink,
   fetchNotifications,
@@ -36,6 +41,7 @@ import {
   relativeTime,
   withAllRead,
   withRead,
+  withoutNotification,
   type WorkforceNotification,
 } from './notifications';
 
@@ -62,6 +68,7 @@ function n(over: Partial<WorkforceNotification> = {}): WorkforceNotification {
 
 beforeEach(() => {
   mockedSignedFetch.mockReset();
+  resetUnreadCache();
   env.base = 'https://agents.example/api';
 });
 
@@ -91,6 +98,47 @@ describe('fetchNotifications', () => {
   it('throws on 404 (route not deployed yet) instead of returning an empty inbox', async () => {
     mockedSignedFetch.mockResolvedValue(jsonResponse({ message: 'Not Found' }, 404));
     await expect(fetchNotifications()).rejects.toThrow(/404.*not deployed.*Not Found/);
+  });
+
+  it('hints "not deployed" on a list 404 even with the handler body', async () => {
+    mockedSignedFetch.mockResolvedValue(jsonResponse({ error: 'not_found' }, 404));
+    await expect(fetchNotifications()).rejects.toThrow(/not deployed/);
+  });
+
+  it('classifies an expired operator session (getAwsCredentials throwing) as auth', async () => {
+    mockedSignedFetch.mockRejectedValue(
+      new Error('Cognito session missing or expired. Sign in via the Hosted UI before invoking SigV4-protected routes.'),
+    );
+    const err = await fetchNotifications().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NotificationsError);
+    expect((err as NotificationsError).kind).toBe('auth');
+    expect((err as Error).message).toMatch(/session has expired/);
+  });
+
+  it('classifies a Cognito NotAuthorizedException as auth', async () => {
+    const e = new Error('Invalid login token. Token expired: 1700000000 >= 1600000000');
+    e.name = 'NotAuthorizedException';
+    mockedSignedFetch.mockRejectedValue(e);
+    await expect(fetchNotifications()).rejects.toMatchObject({ kind: 'auth' });
+  });
+
+  it('a network failure is a network error, not auth', async () => {
+    mockedSignedFetch.mockRejectedValue(new TypeError('Failed to fetch'));
+    await expect(fetchNotifications()).rejects.toMatchObject({ kind: 'network' });
+  });
+
+  it('times out a hung request', async () => {
+    vi.useFakeTimers();
+    try {
+      mockedSignedFetch.mockReturnValue(new Promise(() => {}));
+      const p = fetchNotifications({ timeoutMs: 1000 }).catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(1001);
+      const err = await p;
+      expect(err).toMatchObject({ kind: 'timeout' });
+      expect((err as Error).message).toMatch(/timed out after 1s/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('throws on a 5xx with the handler detail', async () => {
@@ -151,7 +199,26 @@ describe('mark read', () => {
 
   it('throws when a mark-read fails', async () => {
     mockedSignedFetch.mockResolvedValue(jsonResponse({}, 403));
-    await expect(markNotificationRead('n1')).rejects.toThrow(/403/);
+    await expect(markNotificationRead('n1')).rejects.toMatchObject({ kind: 'http', status: 403 });
+  });
+
+  it("reads the handler's own 404 not_found on a row as `gone`, without the not-deployed hint", async () => {
+    mockedSignedFetch.mockResolvedValue(jsonResponse({ error: 'not_found' }, 404));
+    const err = (await markNotificationRead('n1').catch((e: unknown) => e)) as NotificationsError;
+    expect(err.kind).toBe('gone');
+    expect(err.message).not.toMatch(/not deployed/);
+  });
+
+  it('reads a gateway 404 on a row route as a missing route', async () => {
+    mockedSignedFetch.mockResolvedValue(jsonResponse({ message: 'Not Found' }, 404));
+    const err = (await markNotificationRead('n1').catch((e: unknown) => e)) as NotificationsError;
+    expect(err.kind).toBe('http');
+    expect(err.message).toMatch(/not deployed/);
+  });
+
+  it('rejects an off-contract read-all body', async () => {
+    mockedSignedFetch.mockResolvedValue(jsonResponse({ marked: 'all' }));
+    await expect(markAllNotificationsRead()).rejects.toMatchObject({ kind: 'contract' });
   });
 });
 
@@ -227,12 +294,44 @@ describe('classifyLink', () => {
   });
 });
 
-describe('announceNotificationsChanged', () => {
-  it('dispatches the window event the bell listens for', () => {
+describe('bell state + change signal', () => {
+  it('announce dispatches the known count and caches it for the next nav mount', () => {
     const spy = vi.fn();
     window.addEventListener(NOTIFICATIONS_CHANGED_EVENT, spy);
-    announceNotificationsChanged();
+    announceNotificationsChanged(3);
     window.removeEventListener(NOTIFICATIONS_CHANGED_EVENT, spy);
     expect(spy).toHaveBeenCalledTimes(1);
+    expect((spy.mock.calls[0][0] as CustomEvent).detail).toEqual({ unread: 3 });
+    expect(cachedUnread()).toEqual({ kind: 'count', count: 3 });
+  });
+
+  it('the cache expires after UNREAD_CACHE_MS', () => {
+    announceNotificationsChanged(1);
+    expect(cachedUnread(Date.now() + UNREAD_CACHE_MS + 1)).toBeNull();
+  });
+
+  it('loadUnreadState caches a count but not a failure', async () => {
+    mockedSignedFetch.mockResolvedValueOnce(jsonResponse({ notifications: [], unread: 4, next_cursor: null }));
+    expect(await loadUnreadState()).toEqual({ kind: 'count', count: 4 });
+    expect(cachedUnread()).toEqual({ kind: 'count', count: 4 });
+
+    resetUnreadCache();
+    mockedSignedFetch.mockResolvedValueOnce(jsonResponse({ message: 'Internal Server Error' }, 500));
+    const s = await loadUnreadState();
+    expect(s.kind).toBe('unavailable');
+    expect(s.kind === 'unavailable' && s.message).toMatch(/500/);
+    expect(cachedUnread()).toBeNull();
+  });
+
+  it('loadUnreadState is `off` (no marker) when the build cannot reach the API', async () => {
+    env.base = '';
+    expect(await loadUnreadState()).toEqual({ kind: 'off' });
+    expect(mockedSignedFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('withoutNotification', () => {
+  it('drops the row by id', () => {
+    expect(withoutNotification([n({ id: 'a' }), n({ id: 'b' })], 'a').map((x) => x.id)).toEqual(['b']);
   });
 });

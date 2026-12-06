@@ -32,16 +32,17 @@
 // icons and labels), so the two breakpoints can't drift apart; it only
 // adds the grouping headers a vertical list needs to stay scannable.
 
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { NavLink, Link, useLocation } from 'react-router-dom';
 import { SITE_DISPLAY_NAME, SITE_TAGLINE, OPERATOR } from '../config/site';
 import BrandMark from './BrandMark';
 import GlobalSearch from './GlobalSearch';
 import {
   NOTIFICATIONS_CHANGED_EVENT,
-  fetchUnreadCount,
+  cachedUnread,
   formatUnreadBadge,
-  notificationsEnabled,
+  loadUnreadState,
+  type UnreadState,
 } from '../lib/notifications';
 
 type IconProps = { className?: string };
@@ -178,41 +179,81 @@ const DRAWER_GROUPS: { title: string; items: NavItem[] }[] = [
 const NOTIFICATIONS_PATH = '/notifications';
 
 /**
- * Live unread count for the bell, as badge text (null = show nothing).
- * Re-read on every navigation and whenever the Notifications page
- * announces a mark-read. A failed read shows NO number — never a stale or
- * invented one; the page itself carries the loud error (C-4).
+ * Live unread state for the bell.
+ *
+ *  - count        → number badge (hidden at 0, "99+" above 99)
+ *  - unavailable  → a distinct "!" marker carrying the error — a failed read
+ *                   must never look like "0 unread" (C-4)
+ *  - off          → nothing: this build has no live API / SigV4 config, so
+ *                   there is no inbox to be wrong about (local dev, mirror)
+ *
+ * Reads: on mount and on navigation unless a successful read is under
+ * UNREAD_CACHE_MS old; always on window focus / tab becoming visible. After
+ * a mark-read the page publishes the count it knows in the change event and
+ * the bell adopts it without re-reading (the backend count is eventually
+ * consistent and would briefly report the old value).
  */
-function useUnreadBadge(pathname: string): string | null {
-  const [badge, setBadge] = useState<string | null>(null);
-  const [tick, setTick] = useState(0);
+function useUnreadState(pathname: string): UnreadState | null {
+  const [state, setState] = useState<UnreadState | null>(() => cachedUnread());
+  const [forceTick, setForceTick] = useState(0);
+  // Set by focus / visibility / an event without a count: the next read
+  // bypasses the cache. Navigation alone leaves it false.
+  const bypassCache = useRef(false);
 
   useEffect(() => {
-    const bump = () => setTick((t) => t + 1);
-    window.addEventListener(NOTIFICATIONS_CHANGED_EVENT, bump);
-    return () => window.removeEventListener(NOTIFICATIONS_CHANGED_EVENT, bump);
+    const force = () => {
+      bypassCache.current = true;
+      setForceTick((t) => t + 1);
+    };
+    const onChanged = (e: Event) => {
+      const unread = (e as CustomEvent<{ unread?: unknown }>).detail?.unread;
+      if (typeof unread === 'number') setState({ kind: 'count', count: unread });
+      else force();
+    };
+    const onFocus = () => force();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') force();
+    };
+    window.addEventListener(NOTIFICATIONS_CHANGED_EVENT, onChanged);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener(NOTIFICATIONS_CHANGED_EVENT, onChanged);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, []);
 
   useEffect(() => {
-    if (!notificationsEnabled()) {
-      setBadge(null);
-      return;
+    const bypass = bypassCache.current;
+    bypassCache.current = false;
+    if (!bypass) {
+      const cached = cachedUnread();
+      if (cached) {
+        setState(cached);
+        return;
+      }
     }
     let cancelled = false;
-    fetchUnreadCount().then(
-      (n) => {
-        if (!cancelled) setBadge(formatUnreadBadge(n));
-      },
-      () => {
-        if (!cancelled) setBadge(null);
-      },
-    );
+    void loadUnreadState().then((s) => {
+      if (!cancelled) setState(s);
+    });
     return () => {
       cancelled = true;
     };
-  }, [pathname, tick]);
+  }, [pathname, forceTick]);
 
-  return badge;
+  return state;
+}
+
+/** Screen-reader phrase for the unread state, or '' when there is nothing to say. */
+function unreadPhrase(state: UnreadState | null): string {
+  if (state?.kind === 'unavailable') return 'unread count unavailable';
+  if (state?.kind === 'count') {
+    const b = formatUnreadBadge(state.count);
+    return b ? `${b} unread` : '';
+  }
+  return '';
 }
 
 /** Drawer slide/fade duration. Short on purpose — the drawer is a
@@ -235,6 +276,25 @@ function Badge({ value, className = '' }: { value: string; className?: string })
   );
 }
 
+/** The bell's badge for an unread state: a number, the degraded "!" marker
+ *  (outlined, so it can't be mistaken for a count), or nothing. */
+function UnreadBadge({ state, className = '' }: { state: UnreadState | null; className?: string }) {
+  if (state?.kind === 'unavailable') {
+    return (
+      <span
+        aria-hidden
+        data-testid="unread-unavailable"
+        title={`Unread count unavailable: ${state.message}`}
+        className={`min-w-[15px] h-[15px] px-1 rounded-full border border-wf-throwing bg-wf-surface-container-lo text-wf-throwing text-[9px] font-bold flex items-center justify-center ${className}`}
+      >
+        !
+      </span>
+    );
+  }
+  const value = state?.kind === 'count' ? formatUnreadBadge(state.count) : null;
+  return value ? <Badge value={value} className={className} /> : null;
+}
+
 interface Props {
   /** Optional right-aligned slot rendered in a thin strip under the nav. */
   right?: ReactNode;
@@ -252,7 +312,8 @@ export default function GlobalNav({ right }: Props) {
     [],
   );
   const location = useLocation();
-  const unread = useUnreadBadge(location.pathname);
+  const unread = useUnreadState(location.pathname);
+  const unreadText = unreadPhrase(unread);
 
   // Unmount once the exit transition has played out.
   useEffect(() => {
@@ -309,7 +370,7 @@ export default function GlobalNav({ right }: Props) {
         {/* Destinations — the full row from md up. */}
         <nav className="hidden md:flex items-stretch ml-auto h-full">
           {NAV.map(({ to, label, icon: Icon, end }) => {
-            const badge = to === NOTIFICATIONS_PATH ? unread : null;
+            const isBell = to === NOTIFICATIONS_PATH;
             return (
             <NavLink
               key={to}
@@ -325,10 +386,10 @@ export default function GlobalNav({ right }: Props) {
             >
               <span className="relative">
                 <Icon className="w-6 h-6" />
-                {badge && <Badge value={badge} className="absolute -top-1.5 -right-2" />}
+                {isBell && <UnreadBadge state={unread} className="absolute -top-1.5 -right-2" />}
               </span>
               <span className="text-[11px] leading-none">{label}</span>
-              {badge && <span className="sr-only">, {badge} unread</span>}
+              {isBell && unreadText && <span className="sr-only">, {unreadText}</span>}
             </NavLink>
             );
           })}
@@ -372,13 +433,14 @@ export default function GlobalNav({ right }: Props) {
         <button
           type="button"
           onClick={() => setMenuState('open')}
-          aria-label="Open menu"
+          aria-label={unreadText ? `Open menu, ${unreadText} notifications` : 'Open menu'}
+          title={unread?.kind === 'unavailable' ? `Unread count unavailable: ${unread.message}` : undefined}
           aria-expanded={menuOpen}
           aria-haspopup="menu"
           className="md:hidden ml-auto relative shrink-0 w-10 h-10 -mr-1 flex items-center justify-center text-wf-on-surface-variant hover:text-wf-on-surface rounded-wf-sm"
         >
           <MenuIcon className="w-6 h-6" />
-          {unread && <Badge value={unread} className="absolute top-1 right-0.5" />}
+          <UnreadBadge state={unread} className="absolute top-1 right-0.5" />
         </button>
       </div>
 
@@ -411,7 +473,8 @@ export default function GlobalNav({ right }: Props) {
 // `motion-reduce:transition-none` keeps the same open/close semantics
 // without the movement, matching how the skeletons opt out of their
 // shimmer.
-function MobileMenu({ open, onClose, unread }: { open: boolean; onClose: () => void; unread: string | null }) {
+function MobileMenu({ open, onClose, unread }: { open: boolean; onClose: () => void; unread: UnreadState | null }) {
+  const unreadText = unreadPhrase(unread);
   const [entered, setEntered] = useState(false);
   useEffect(() => {
     const id = requestAnimationFrame(() => setEntered(true));
@@ -468,7 +531,7 @@ function MobileMenu({ open, onClose, unread }: { open: boolean; onClose: () => v
               </div>
               <ul>
                 {group.items.map(({ to, label, icon: Icon, end }) => {
-                  const badge = to === NOTIFICATIONS_PATH ? unread : null;
+                  const isBell = to === NOTIFICATIONS_PATH;
                   return (
                   <li key={to}>
                     <NavLink
@@ -484,8 +547,8 @@ function MobileMenu({ open, onClose, unread }: { open: boolean; onClose: () => v
                     >
                       <Icon className="w-5 h-5 shrink-0" />
                       <span className="text-sm flex-1">{label}</span>
-                      {badge && <Badge value={badge} />}
-                      {badge && <span className="sr-only">, {badge} unread</span>}
+                      {isBell && <UnreadBadge state={unread} />}
+                      {isBell && unreadText && <span className="sr-only">, {unreadText}</span>}
                     </NavLink>
                   </li>
                   );
