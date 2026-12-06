@@ -14,7 +14,8 @@
 //   Messaging     → /messaging   (placeholder — talent-to-talent comms)
 //   Rooms         → /rooms       (purpose-first deliberation — a question,
 //                                  the members summoned to settle it)
-//   Notifications → /notifications (placeholder — network activity)
+//   Notifications → /notifications (the operator's failure / attention inbox;
+//                                  the bell badge is the live unread count)
 //   Performance   → /performance (the operator overview / dashboard)
 //   Me            → /account     (the operator's own account)
 //
@@ -31,11 +32,20 @@
 // icons and labels), so the two breakpoints can't drift apart; it only
 // adds the grouping headers a vertical list needs to stay scannable.
 
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { NavLink, Link, useLocation } from 'react-router-dom';
 import { SITE_DISPLAY_NAME, SITE_TAGLINE, OPERATOR } from '../config/site';
 import BrandMark from './BrandMark';
 import GlobalSearch from './GlobalSearch';
+import {
+  NOTIFICATIONS_CHANGED_EVENT,
+  cachedUnread,
+  formatUnreadBadge,
+  loadUnreadState,
+  menuButtonLabel,
+  unreadPhrase,
+  type UnreadState,
+} from '../lib/notifications';
 
 type IconProps = { className?: string };
 
@@ -141,7 +151,6 @@ interface NavItem {
   label: string;
   icon: (p: IconProps) => ReactNode;
   end?: boolean;
-  badge?: string;
 }
 
 const NAV: NavItem[] = [
@@ -152,7 +161,7 @@ const NAV: NavItem[] = [
   { to: '/reports',       label: 'Reports',       icon: ReportsIcon },
   { to: '/messaging',     label: 'Messaging',     icon: MessageIcon },
   { to: '/rooms',         label: 'Rooms',         icon: RoomsIcon },
-  { to: '/notifications', label: 'Notifications', icon: BellIcon, badge: '3' },
+  { to: '/notifications', label: 'Notifications', icon: BellIcon },
 ];
 
 /** The public landing page at the apex — outside AuthBoundary. */
@@ -169,8 +178,85 @@ const DRAWER_GROUPS: { title: string; items: NavItem[] }[] = [
   { title: 'Inbox',   items: NAV.slice(5) }, // Messaging, Rooms, Notifications
 ];
 
-/** Number shown on the hamburger when the drawer is closed. */
-const UNREAD = NAV.find((n) => n.to === '/notifications')?.badge;
+const NOTIFICATIONS_PATH = '/notifications';
+
+/**
+ * Live unread state for the bell.
+ *
+ *  - count        → number badge (hidden at 0, "99+" above 99)
+ *  - unavailable  → a distinct "!" marker carrying the error — a failed read
+ *                   must never look like "0 unread" (C-4)
+ *  - off          → nothing: this build has no live API / SigV4 config, so
+ *                   there is no inbox to be wrong about (local dev, mirror)
+ *
+ * Reads: on mount and on navigation unless a successful read is under
+ * UNREAD_CACHE_MS old; always on window focus / tab becoming visible. After
+ * a mark-read the page publishes the count it knows in the change event and
+ * the bell adopts it without re-reading (the backend count is eventually
+ * consistent and would briefly report the old value).
+ */
+function useUnreadState(pathname: string): UnreadState | null {
+  const [state, setState] = useState<UnreadState | null>(() => cachedUnread());
+  const [forceTick, setForceTick] = useState(0);
+  // Set by focus / visibility / an event without a count: the next read
+  // bypasses the cache. Navigation alone leaves it false.
+  const bypassCache = useRef(false);
+  const lastForcedAt = useRef(0);
+
+  useEffect(() => {
+    const force = () => {
+      // Returning to the tab fires visibilitychange AND focus back to back;
+      // one read covers both.
+      const now = Date.now();
+      if (now - lastForcedAt.current < FORCE_COALESCE_MS) return;
+      lastForcedAt.current = now;
+      bypassCache.current = true;
+      setForceTick((t) => t + 1);
+    };
+    const onChanged = (e: Event) => {
+      const unread = (e as CustomEvent<{ unread?: unknown }>).detail?.unread;
+      if (typeof unread === 'number') setState({ kind: 'count', count: unread });
+      else force();
+    };
+    const onFocus = () => force();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') force();
+    };
+    window.addEventListener(NOTIFICATIONS_CHANGED_EVENT, onChanged);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener(NOTIFICATIONS_CHANGED_EVENT, onChanged);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+
+  useEffect(() => {
+    const bypass = bypassCache.current;
+    bypassCache.current = false;
+    if (!bypass) {
+      const cached = cachedUnread();
+      if (cached) {
+        setState(cached);
+        return;
+      }
+    }
+    let cancelled = false;
+    void loadUnreadState().then((s) => {
+      // null = superseded by a count the page announced mid-flight.
+      if (!cancelled && s !== null) setState(s);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [pathname, forceTick]);
+
+  return state;
+}
+
+/** Focus + visibilitychange within this window trigger one read, not two. */
+const FORCE_COALESCE_MS = 1000;
 
 /** Drawer slide/fade duration. Short on purpose — the drawer is a
  *  navigation affordance, so it should feel like the panel was already
@@ -184,11 +270,31 @@ type MenuState = 'closed' | 'open' | 'closing';
 function Badge({ value, className = '' }: { value: string; className?: string }) {
   return (
     <span
+      aria-hidden
       className={`min-w-[15px] h-[15px] px-1 rounded-full bg-wf-tertiary text-wf-on-tertiary text-[9px] font-bold flex items-center justify-center ${className}`}
     >
       {value}
     </span>
   );
+}
+
+/** The bell's badge for an unread state: a number, the degraded "!" marker
+ *  (outlined, so it can't be mistaken for a count), or nothing. */
+function UnreadBadge({ state, className = '' }: { state: UnreadState | null; className?: string }) {
+  if (state?.kind === 'unavailable') {
+    return (
+      <span
+        aria-hidden
+        data-testid="unread-unavailable"
+        title={`Unread count unavailable: ${state.message}`}
+        className={`min-w-[15px] h-[15px] px-1 rounded-full border border-wf-throwing bg-wf-surface-container-lo text-wf-throwing text-[9px] font-bold flex items-center justify-center ${className}`}
+      >
+        !
+      </span>
+    );
+  }
+  const value = state?.kind === 'count' ? formatUnreadBadge(state.count) : null;
+  return value ? <Badge value={value} className={className} /> : null;
 }
 
 interface Props {
@@ -208,6 +314,8 @@ export default function GlobalNav({ right }: Props) {
     [],
   );
   const location = useLocation();
+  const unread = useUnreadState(location.pathname);
+  const unreadText = unreadPhrase(unread);
 
   // Unmount once the exit transition has played out.
   useEffect(() => {
@@ -263,7 +371,9 @@ export default function GlobalNav({ right }: Props) {
 
         {/* Destinations — the full row from md up. */}
         <nav className="hidden md:flex items-stretch ml-auto h-full">
-          {NAV.map(({ to, label, icon: Icon, end, badge }) => (
+          {NAV.map(({ to, label, icon: Icon, end }) => {
+            const isBell = to === NOTIFICATIONS_PATH;
+            return (
             <NavLink
               key={to}
               to={to}
@@ -278,11 +388,13 @@ export default function GlobalNav({ right }: Props) {
             >
               <span className="relative">
                 <Icon className="w-6 h-6" />
-                {badge && <Badge value={badge} className="absolute -top-1.5 -right-2" />}
+                {isBell && <UnreadBadge state={unread} className="absolute -top-1.5 -right-2" />}
               </span>
               <span className="text-[11px] leading-none">{label}</span>
+              {isBell && unreadText && <span className="sr-only">, {unreadText}</span>}
             </NavLink>
-          ))}
+            );
+          })}
 
           {/* Performance — the operator overview, now its own labelled
               destination instead of hiding behind the avatar. */}
@@ -323,13 +435,14 @@ export default function GlobalNav({ right }: Props) {
         <button
           type="button"
           onClick={() => setMenuState('open')}
-          aria-label="Open menu"
+          aria-label={menuButtonLabel(unread)}
+          title={unread?.kind === 'unavailable' ? `Unread count unavailable: ${unread.message}` : undefined}
           aria-expanded={menuOpen}
           aria-haspopup="menu"
           className="md:hidden ml-auto relative shrink-0 w-10 h-10 -mr-1 flex items-center justify-center text-wf-on-surface-variant hover:text-wf-on-surface rounded-wf-sm"
         >
           <MenuIcon className="w-6 h-6" />
-          {UNREAD && <Badge value={UNREAD} className="absolute top-1 right-0.5" />}
+          <UnreadBadge state={unread} className="absolute top-1 right-0.5" />
         </button>
       </div>
 
@@ -346,7 +459,7 @@ export default function GlobalNav({ right }: Props) {
           `backdrop-blur`, and a backdrop-filter establishes a containing
           block for fixed descendants — nesting the drawer there would pin
           `inset-0` to the 56px header box instead of the viewport. */}
-      {menuState !== 'closed' && <MobileMenu open={menuOpen} onClose={closeMenu} />}
+      {menuState !== 'closed' && <MobileMenu open={menuOpen} onClose={closeMenu} unread={unread} />}
     </>
   );
 }
@@ -362,7 +475,8 @@ export default function GlobalNav({ right }: Props) {
 // `motion-reduce:transition-none` keeps the same open/close semantics
 // without the movement, matching how the skeletons opt out of their
 // shimmer.
-function MobileMenu({ open, onClose }: { open: boolean; onClose: () => void }) {
+function MobileMenu({ open, onClose, unread }: { open: boolean; onClose: () => void; unread: UnreadState | null }) {
+  const unreadText = unreadPhrase(unread);
   const [entered, setEntered] = useState(false);
   useEffect(() => {
     const id = requestAnimationFrame(() => setEntered(true));
@@ -418,7 +532,9 @@ function MobileMenu({ open, onClose }: { open: boolean; onClose: () => void }) {
                 {group.title}
               </div>
               <ul>
-                {group.items.map(({ to, label, icon: Icon, end, badge }) => (
+                {group.items.map(({ to, label, icon: Icon, end }) => {
+                  const isBell = to === NOTIFICATIONS_PATH;
+                  return (
                   <li key={to}>
                     <NavLink
                       to={to}
@@ -433,10 +549,17 @@ function MobileMenu({ open, onClose }: { open: boolean; onClose: () => void }) {
                     >
                       <Icon className="w-5 h-5 shrink-0" />
                       <span className="text-sm flex-1">{label}</span>
-                      {badge && <Badge value={badge} />}
+                      {isBell && unread?.kind === 'unavailable' && (
+                        <span className="font-wfmono text-[9px] uppercase tracking-[0.12em] text-wf-throwing" aria-hidden>
+                          unavailable
+                        </span>
+                      )}
+                      {isBell && <UnreadBadge state={unread} />}
+                      {isBell && unreadText && <span className="sr-only">, {unreadText}</span>}
                     </NavLink>
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             </div>
           ))}
