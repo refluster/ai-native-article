@@ -1,6 +1,6 @@
 # ADR-0051 — Operator notifications: one writer, a `NOTIFICATION#` row family, e-mail for errors through the alarm topic
 
-- **Status**: Proposed
+- **Status**: Accepted
 - **Date**: 2026-12-05
 - **Deciders**: operator
 - **Epics**: — (follow-up issue #932; ML-041)
