@@ -235,7 +235,7 @@ describe('GlobalNav', () => {
     renderNav()
     const hamburger = screen.getByRole('button', MENU)
     expect(await within(hamburger).findByText('!')).toBeInTheDocument()
-    expect(hamburger).toHaveAccessibleName('Open menu, unread count unavailable notifications')
+    expect(hamburger).toHaveAccessibleName('Open menu, unread count unavailable')
     expect(hamburger).toHaveAttribute('title', expect.stringContaining('→ 500'))
     // Desktop bell: marker + sr-only text, the error in the marker's title.
     const bell = within(screen.getByRole('navigation')).getByText('Notifications').closest('a') as HTMLElement
@@ -248,6 +248,8 @@ describe('GlobalNav', () => {
     const drawer = screen.getByRole('dialog', { name: 'Menu' })
     const row = within(drawer).getByText('Notifications').closest('a') as HTMLElement
     expect(within(row).getByTestId('unread-unavailable')).toBeInTheDocument()
+    // The drawer has room to say it in words, not just "!".
+    expect(within(row).getByText('unavailable')).toBeInTheDocument()
   })
 
   it('shows nothing (no marker) when this build cannot reach the API', async () => {
@@ -297,6 +299,35 @@ describe('GlobalNav', () => {
     fireEvent.click(within(screen.getByRole('navigation')).getByText('Projects'))
     expect(await within(hamburger).findByText('5')).toBeInTheDocument()
     expect(mockedLoad).toHaveBeenCalledTimes(2)
+  })
+
+  it('coalesces visibilitychange + focus into one read', async () => {
+    mockedLoad.mockImplementation(async () => {
+      announceNotificationsChanged(4)
+      return count(4)
+    })
+    renderNav()
+    await within(screen.getByRole('button', MENU)).findByText('4')
+    expect(mockedLoad).toHaveBeenCalledTimes(1)
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange')) // jsdom: visibilityState 'visible'
+      window.dispatchEvent(new Event('focus'))
+    })
+    await act(async () => {})
+    expect(mockedLoad).toHaveBeenCalledTimes(2)
+  })
+
+  it('ignores a read that the lib reports as superseded (null)', async () => {
+    mockedLoad.mockResolvedValueOnce(count(2)).mockResolvedValueOnce(null)
+    renderNav()
+    const hamburger = screen.getByRole('button', MENU)
+    await within(hamburger).findByText('2')
+    act(() => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await waitFor(() => expect(mockedLoad).toHaveBeenCalledTimes(2))
+    await act(async () => {})
+    expect(within(hamburger).getByText('2')).toBeInTheDocument()
   })
 
   it('re-reads on window focus even with a fresh cache', async () => {

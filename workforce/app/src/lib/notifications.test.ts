@@ -29,6 +29,12 @@ import {
   cachedUnread,
   loadUnreadState,
   resetUnreadCache,
+  INBOX_INITIAL,
+  inboxReducer,
+  menuButtonLabel,
+  outcomeUnknown,
+  unreadPhrase,
+  type InboxState,
   appendPage,
   classifyLink,
   fetchNotifications,
@@ -127,6 +133,49 @@ describe('fetchNotifications', () => {
     await expect(fetchNotifications()).rejects.toMatchObject({ kind: 'network' });
   });
 
+  it('passes an abort signal to signedFetch and aborts it on the deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      mockedSignedFetch.mockReturnValue(new Promise(() => {}));
+      const p = fetchNotifications({ timeoutMs: 500 }).catch((e: unknown) => e);
+      const init = mockedSignedFetch.mock.calls[0][1] as RequestInit;
+      expect(init.signal).toBeInstanceOf(AbortSignal);
+      expect(init.signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(501);
+      expect(await p).toMatchObject({ kind: 'timeout' });
+      expect(init.signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('covers a hung body read with the same deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const hung = { ok: true, status: 200, json: () => new Promise(() => {}) } as unknown as Response;
+      mockedSignedFetch.mockResolvedValue(hung);
+      const p = fetchNotifications({ timeoutMs: 500 }).catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(501);
+      expect(await p).toMatchObject({ kind: 'timeout' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reads an API 403 for expired credentials as auth', async () => {
+    mockedSignedFetch.mockResolvedValue(
+      jsonResponse({ message: 'The security token included in the request is expired' }, 403),
+    );
+    await expect(fetchNotifications()).rejects.toMatchObject({ kind: 'auth', status: 403 });
+    mockedSignedFetch.mockResolvedValue(jsonResponse({ message: 'Signature expired: 20261206T000000Z is now earlier than …' }, 403));
+    await expect(markAllNotificationsRead()).rejects.toMatchObject({ kind: 'auth' });
+  });
+
+  it('keeps any other 403 an http error (no sign-in loop for a policy problem)', async () => {
+    mockedSignedFetch.mockResolvedValue(jsonResponse({ message: 'Forbidden' }, 403));
+    await expect(fetchNotifications()).rejects.toMatchObject({ kind: 'http', status: 403 });
+  });
+
   it('times out a hung request', async () => {
     vi.useFakeTimers();
     try {
@@ -207,6 +256,15 @@ describe('mark read', () => {
     const err = (await markNotificationRead('n1').catch((e: unknown) => e)) as NotificationsError;
     expect(err.kind).toBe('gone');
     expect(err.message).not.toMatch(/not deployed/);
+  });
+
+  it("reads the handler's catch-all 404 (with routeKey) as a missing route, not an expired row", async () => {
+    mockedSignedFetch.mockResolvedValue(
+      jsonResponse({ error: 'not_found', routeKey: 'POST /notifications/{id}/read' }, 404),
+    );
+    const err = (await markNotificationRead('n1').catch((e: unknown) => e)) as NotificationsError;
+    expect(err.kind).toBe('http');
+    expect(err.message).toMatch(/not deployed/);
   });
 
   it('reads a gateway 404 on a row route as a missing route', async () => {
@@ -318,9 +376,49 @@ describe('bell state + change signal', () => {
     resetUnreadCache();
     mockedSignedFetch.mockResolvedValueOnce(jsonResponse({ message: 'Internal Server Error' }, 500));
     const s = await loadUnreadState();
-    expect(s.kind).toBe('unavailable');
-    expect(s.kind === 'unavailable' && s.message).toMatch(/500/);
+    expect(s?.kind).toBe('unavailable');
+    expect(s?.kind === 'unavailable' && s.message).toMatch(/500/);
     expect(cachedUnread()).toBeNull();
+  });
+
+  it('a failed read clears a cached success, so the old number cannot come back', async () => {
+    mockedSignedFetch.mockResolvedValueOnce(jsonResponse({ notifications: [], unread: 4, next_cursor: null }));
+    await loadUnreadState();
+    expect(cachedUnread()).toEqual({ kind: 'count', count: 4 });
+    mockedSignedFetch.mockResolvedValueOnce(jsonResponse({}, 503));
+    expect((await loadUnreadState())?.kind).toBe('unavailable');
+    expect(cachedUnread()).toBeNull();
+  });
+
+  it('a read that started before an announce is dropped — result and cache write', async () => {
+    let resolve!: (r: Response) => void;
+    mockedSignedFetch.mockReturnValueOnce(new Promise<Response>((r) => (resolve = r)));
+    const p = loadUnreadState();
+    announceNotificationsChanged(1);
+    resolve(jsonResponse({ notifications: [], unread: 9, next_cursor: null }));
+    expect(await p).toBeNull();
+    expect(cachedUnread()).toEqual({ kind: 'count', count: 1 });
+  });
+
+  it('a failure that started before an announce does not clear the announced count', async () => {
+    let resolve!: (r: Response) => void;
+    mockedSignedFetch.mockReturnValueOnce(new Promise<Response>((r) => (resolve = r)));
+    const p = loadUnreadState();
+    announceNotificationsChanged(2);
+    resolve(jsonResponse({}, 500));
+    expect(await p).toBeNull();
+    expect(cachedUnread()).toEqual({ kind: 'count', count: 2 });
+  });
+
+  it('builds the phone menu label per state', () => {
+    expect(menuButtonLabel(null)).toBe('Open menu');
+    expect(menuButtonLabel({ kind: 'off' })).toBe('Open menu');
+    expect(menuButtonLabel({ kind: 'count', count: 0 })).toBe('Open menu');
+    expect(menuButtonLabel({ kind: 'count', count: 1 })).toBe('Open menu, 1 unread notification');
+    expect(menuButtonLabel({ kind: 'count', count: 3 })).toBe('Open menu, 3 unread notifications');
+    expect(menuButtonLabel({ kind: 'count', count: 120 })).toBe('Open menu, 99+ unread notifications');
+    expect(menuButtonLabel({ kind: 'unavailable', message: 'x' })).toBe('Open menu, unread count unavailable');
+    expect(unreadPhrase({ kind: 'unavailable', message: 'x' })).toBe('unread count unavailable');
   });
 
   it('loadUnreadState is `off` (no marker) when the build cannot reach the API', async () => {
@@ -333,5 +431,97 @@ describe('bell state + change signal', () => {
 describe('withoutNotification', () => {
   it('drops the row by id', () => {
     expect(withoutNotification([n({ id: 'a' }), n({ id: 'b' })], 'a').map((x) => x.id)).toEqual(['b']);
+  });
+});
+
+describe('outcomeUnknown', () => {
+  it('is true for timeouts, network failures, off-contract bodies and 5xx', () => {
+    expect(outcomeUnknown(new NotificationsError('timeout', 't'))).toBe(true);
+    expect(outcomeUnknown(new NotificationsError('network', 'n'))).toBe(true);
+    expect(outcomeUnknown(new NotificationsError('contract', 'c'))).toBe(true);
+    expect(outcomeUnknown(new NotificationsError('http', 'h', 502))).toBe(true);
+    expect(outcomeUnknown(new Error('unclassified'))).toBe(true);
+  });
+  it('is false for definite refusals', () => {
+    expect(outcomeUnknown(new NotificationsError('http', 'h', 403))).toBe(false);
+    expect(outcomeUnknown(new NotificationsError('auth', 'a'))).toBe(false);
+    expect(outcomeUnknown(new NotificationsError('gone', 'g', 404))).toBe(false);
+  });
+});
+
+describe('inboxReducer', () => {
+  const page = (rows: WorkforceNotification[], unread: number, next_cursor: string | null = null) => ({
+    notifications: rows,
+    unread,
+    next_cursor,
+  });
+  const A = n({ id: 'a' });
+  const B = n({ id: 'b', severity: 'warning' });
+  const C = n({ id: 'c', severity: 'info' });
+  function ready(rows: WorkforceNotification[], unread: number, cursor: string | null = null): InboxState {
+    let st = inboxReducer(INBOX_INITIAL, { type: 'load', gen: 1 });
+    st = inboxReducer(st, { type: 'loaded', gen: 1, page: page(rows, unread, cursor) });
+    return st;
+  }
+
+  it('a mark-read that lands while a load-more is in flight survives the load-more', () => {
+    let st = ready([A, B], 2, 'c2');
+    // load-more requested (gen 1) … mark-read of A resolves first …
+    st = inboxReducer(st, { type: 'read', gen: 1, id: 'a', readAt: 'T1' });
+    // … then the load-more lands with a stale copy of A and stale-high unread.
+    st = inboxReducer(st, { type: 'more', gen: 1, page: page([{ ...A }, C], 3) });
+    expect(st.items.map((x) => [x.id, x.read_at])).toEqual([
+      ['a', 'T1'],
+      ['b', null],
+      ['c', null],
+    ]);
+    expect(st.unread).toBe(1);
+    // A second mark-read of the same row cannot decrement again.
+    st = inboxReducer(st, { type: 'read', gen: 1, id: 'a', readAt: 'T2' });
+    expect(st.unread).toBe(1);
+  });
+
+  it('drops every result from an older generation', () => {
+    let st = ready([A, B], 2, 'c2');
+    st = inboxReducer(st, { type: 'load', gen: 2 });
+    st = inboxReducer(st, { type: 'loaded', gen: 2, page: page([A, B], 2) });
+    const before = st;
+    st = inboxReducer(st, { type: 'read', gen: 1, id: 'a', readAt: 'T' });
+    st = inboxReducer(st, { type: 'gone', gen: 1, id: 'b' });
+    st = inboxReducer(st, { type: 'allRead', gen: 1, readAt: 'T' });
+    st = inboxReducer(st, { type: 'more', gen: 1, page: page([C], 9) });
+    st = inboxReducer(st, { type: 'loaded', gen: 1, page: page([], 0) });
+    expect(st).toBe(before);
+  });
+
+  it('never turns a list that is reloading into an empty one', () => {
+    let st = ready([A], 1);
+    st = inboxReducer(st, { type: 'load', gen: 2 });
+    st = inboxReducer(st, { type: 'read', gen: 2, id: 'a', readAt: 'T' });
+    st = inboxReducer(st, { type: 'gone', gen: 2, id: 'a' });
+    st = inboxReducer(st, { type: 'allRead', gen: 2, readAt: 'T' });
+    expect(st.status).toBe('loading');
+    // …and no decrement lands on top of the fresh server count.
+    st = inboxReducer(st, { type: 'loaded', gen: 2, page: page([A], 1) });
+    expect(st.unread).toBe(1);
+    expect(st.items[0].read_at).toBeNull();
+  });
+
+  it('gone removes the row and decrements only if it was unread', () => {
+    let st = ready([A, { ...B, read_at: 'T0' }], 1);
+    st = inboxReducer(st, { type: 'gone', gen: 1, id: 'b' });
+    expect(st.unread).toBe(1);
+    st = inboxReducer(st, { type: 'gone', gen: 1, id: 'a' });
+    expect(st.unread).toBe(0);
+    expect(st.items).toEqual([]);
+  });
+
+  it('allRead marks every row and zeroes the count; unreadOverride wins over the server count', () => {
+    let st = inboxReducer(ready([A, B], 2), { type: 'allRead', gen: 1, readAt: 'T' });
+    expect(st.unread).toBe(0);
+    expect(st.items.every((x) => x.read_at === 'T')).toBe(true);
+    st = inboxReducer(st, { type: 'load', gen: 2 });
+    st = inboxReducer(st, { type: 'loaded', gen: 2, page: page([A, B], 5), unreadOverride: 1 });
+    expect(st.unread).toBe(1);
   });
 });

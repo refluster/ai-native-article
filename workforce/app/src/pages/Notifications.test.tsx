@@ -8,7 +8,7 @@
 // the backend is not deployed) renders a loud error, never an empty inbox.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup, fireEvent, waitFor, within } from '@testing-library/react';
+import { render, screen, cleanup, fireEvent, waitFor, within, act } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 
 vi.mock('../lib/notifications', async (importOriginal) => {
@@ -205,25 +205,101 @@ describe('Notifications page', () => {
     expect(mAnnounce).toHaveBeenCalledWith(0);
   });
 
-  it('surfaces a failed mark-all and leaves rows unread', async () => {
+  it('surfaces a refused mark-all (4xx) and leaves rows unread', async () => {
     mFetch.mockResolvedValue({ notifications: [ERR, WARN], unread: 2, next_cursor: null });
-    mReadAll.mockRejectedValue(new Error('agents-api POST /notifications/read-all → 500'));
+    mReadAll.mockRejectedValue(new NotificationsError('http', 'agents-api POST /notifications/read-all → 403 · Forbidden', 403));
     renderPage();
     fireEvent.click(await screen.findByRole('button', { name: 'Mark all read' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Could not mark all notifications read: agents-api POST /notifications/read-all → 500');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not mark all notifications read: agents-api POST /notifications/read-all → 403 · Forbidden',
+    );
     expect(screen.getAllByRole('button', { name: /^Mark read/ })).toHaveLength(2);
     expect(screen.getByText('2 unread')).toBeInTheDocument();
-    expect(mAnnounce).not.toHaveBeenCalled();
+    expect(mAnnounce).not.toHaveBeenCalledWith(0);
+    expect(mFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('surfaces a failed mark-read instead of pretending it worked', async () => {
+  it('surfaces a refused mark-read (4xx) instead of pretending it worked', async () => {
     mFetch.mockResolvedValue({ notifications: [ERR], unread: 1, next_cursor: null });
-    mRead.mockRejectedValue(new Error('agents-api POST /notifications/n1/read → 500'));
+    mRead.mockRejectedValue(new NotificationsError('http', 'agents-api POST /notifications/n1/read → 403', 403));
     renderPage();
     fireEvent.click(await screen.findByRole('button', { name: 'Mark read: article-level2 run threw' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(/500/);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/403/);
     expect(screen.getByRole('article', { name: /Error, unread/ })).toBeInTheDocument();
-    expect(mAnnounce).not.toHaveBeenCalled();
+    expect(mAnnounce).not.toHaveBeenCalledWith(0);
+  });
+
+  it('a mark-read with an unknown outcome (timeout) reloads and says so', async () => {
+    mFetch
+      .mockResolvedValueOnce({ notifications: [ERR, WARN], unread: 2, next_cursor: null })
+      .mockResolvedValueOnce({ notifications: [{ ...ERR, read_at: '2026-12-05T12:00:00Z' }, WARN], unread: 1, next_cursor: null });
+    mRead.mockRejectedValue(new NotificationsError('timeout', 'agents-api POST /notifications/n1/read timed out after 20s'));
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Mark read: article-level2 run threw' }));
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      /Could not confirm whether "article-level2 run threw" was marked read \(.*timed out.*\)\. The list was reloaded/,
+    );
+    await screen.findByRole('article', { name: 'Error: article-level2 run threw' });
+    expect(mFetch).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('1 unread')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('a mark-all with an unknown outcome (5xx) reloads and says so', async () => {
+    mFetch
+      .mockResolvedValueOnce({ notifications: [ERR, WARN], unread: 2, next_cursor: null })
+      .mockResolvedValueOnce({ notifications: [ERR, WARN], unread: 2, next_cursor: null });
+    mReadAll.mockRejectedValue(new NotificationsError('http', 'agents-api POST /notifications/read-all → 502', 502));
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Mark all read' }));
+    expect(await screen.findByText(/Could not confirm whether all notifications were marked read/)).toBeInTheDocument();
+    await waitFor(() => expect(mFetch).toHaveBeenCalledTimes(2));
+    expect(await screen.findAllByRole('button', { name: /^Mark read/ })).toHaveLength(2);
+  });
+
+  it('a mark-read that lands while load more is in flight is not undone by it', async () => {
+    const more = deferred<Awaited<ReturnType<typeof fetchNotifications>>>();
+    mFetch
+      .mockResolvedValueOnce({ notifications: [ERR, WARN], unread: 2, next_cursor: 'c2' })
+      .mockReturnValueOnce(more.promise);
+    mRead.mockResolvedValue({ id: 'n1', read_at: '2026-12-05T12:00:00Z' });
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mark read: article-level2 run threw' }));
+    await screen.findByRole('article', { name: 'Error: article-level2 run threw' });
+    expect(screen.getByText('1 unread')).toBeInTheDocument();
+    // The load-more lands with a stale unread copy of n1 and a stale-high count.
+    await act(async () => more.resolve({ notifications: [{ ...ERR }, INFO], unread: 3, next_cursor: null }));
+    expect(screen.getByRole('article', { name: 'Error: article-level2 run threw' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Mark read: article-level2 run threw' })).toBeNull();
+    expect(screen.getByText('Article site deployed')).toBeInTheDocument();
+    expect(screen.getByText('1 unread')).toBeInTheDocument();
+    expect(mAnnounce).toHaveBeenLastCalledWith(1);
+  });
+
+  it('announces the freshly loaded count to the bell', async () => {
+    mFetch.mockResolvedValue({ notifications: [ERR, WARN], unread: 7, next_cursor: 'c2' });
+    renderPage();
+    await screen.findByText('7 unread');
+    expect(mAnnounce).toHaveBeenCalledWith(7);
+  });
+
+  it('"Unread only" with nothing unread says all caught up and offers to clear the filter', async () => {
+    mFetch.mockResolvedValue({ notifications: [INFO], unread: 0, next_cursor: null });
+    renderPage();
+    await screen.findByText('Article site deployed');
+    fireEvent.click(screen.getByRole('button', { name: 'Unread only' }));
+    expect(screen.getByText('All caught up — no unread notifications')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Show all notifications' }));
+    expect(screen.getByText('Article site deployed')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Unread only' })).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('puts the full URL in the title of a (truncated) link', async () => {
+    mFetch.mockResolvedValue({ notifications: [ERR], unread: 1, next_cursor: null });
+    renderPage();
+    const link = await screen.findByRole('link', { name: /actions\/runs\/1/ });
+    expect(link).toHaveAttribute('title', 'https://github.com/refluster/ai-native-article/actions/runs/1');
   });
 
   it('loads more via next_cursor', async () => {

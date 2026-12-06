@@ -48,7 +48,7 @@ describe('GlobalNav bell — expired operator session', () => {
     )
     const hamburger = screen.getByRole('button', { name: /^Open menu/ })
     expect(await within(hamburger).findByText('!')).toBeInTheDocument()
-    expect(hamburger).toHaveAccessibleName('Open menu, unread count unavailable notifications')
+    expect(hamburger).toHaveAccessibleName('Open menu, unread count unavailable')
     const bell = within(screen.getByRole('navigation')).getByText('Notifications').closest('a') as HTMLElement
     expect(within(bell).getByTestId('unread-unavailable')).toHaveAttribute(
       'title',

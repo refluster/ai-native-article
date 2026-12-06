@@ -42,6 +42,8 @@ import {
   cachedUnread,
   formatUnreadBadge,
   loadUnreadState,
+  menuButtonLabel,
+  unreadPhrase,
   type UnreadState,
 } from '../lib/notifications';
 
@@ -199,9 +201,15 @@ function useUnreadState(pathname: string): UnreadState | null {
   // Set by focus / visibility / an event without a count: the next read
   // bypasses the cache. Navigation alone leaves it false.
   const bypassCache = useRef(false);
+  const lastForcedAt = useRef(0);
 
   useEffect(() => {
     const force = () => {
+      // Returning to the tab fires visibilitychange AND focus back to back;
+      // one read covers both.
+      const now = Date.now();
+      if (now - lastForcedAt.current < FORCE_COALESCE_MS) return;
+      lastForcedAt.current = now;
       bypassCache.current = true;
       setForceTick((t) => t + 1);
     };
@@ -236,7 +244,8 @@ function useUnreadState(pathname: string): UnreadState | null {
     }
     let cancelled = false;
     void loadUnreadState().then((s) => {
-      if (!cancelled) setState(s);
+      // null = superseded by a count the page announced mid-flight.
+      if (!cancelled && s !== null) setState(s);
     });
     return () => {
       cancelled = true;
@@ -246,15 +255,8 @@ function useUnreadState(pathname: string): UnreadState | null {
   return state;
 }
 
-/** Screen-reader phrase for the unread state, or '' when there is nothing to say. */
-function unreadPhrase(state: UnreadState | null): string {
-  if (state?.kind === 'unavailable') return 'unread count unavailable';
-  if (state?.kind === 'count') {
-    const b = formatUnreadBadge(state.count);
-    return b ? `${b} unread` : '';
-  }
-  return '';
-}
+/** Focus + visibilitychange within this window trigger one read, not two. */
+const FORCE_COALESCE_MS = 1000;
 
 /** Drawer slide/fade duration. Short on purpose — the drawer is a
  *  navigation affordance, so it should feel like the panel was already
@@ -433,7 +435,7 @@ export default function GlobalNav({ right }: Props) {
         <button
           type="button"
           onClick={() => setMenuState('open')}
-          aria-label={unreadText ? `Open menu, ${unreadText} notifications` : 'Open menu'}
+          aria-label={menuButtonLabel(unread)}
           title={unread?.kind === 'unavailable' ? `Unread count unavailable: ${unread.message}` : undefined}
           aria-expanded={menuOpen}
           aria-haspopup="menu"
@@ -547,6 +549,11 @@ function MobileMenu({ open, onClose, unread }: { open: boolean; onClose: () => v
                     >
                       <Icon className="w-5 h-5 shrink-0" />
                       <span className="text-sm flex-1">{label}</span>
+                      {isBell && unread?.kind === 'unavailable' && (
+                        <span className="font-wfmono text-[9px] uppercase tracking-[0.12em] text-wf-throwing" aria-hidden>
+                          unavailable
+                        </span>
+                      )}
                       {isBell && <UnreadBadge state={unread} />}
                       {isBell && unreadText && <span className="sr-only">, {unreadText}</span>}
                     </NavLink>

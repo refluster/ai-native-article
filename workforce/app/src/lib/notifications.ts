@@ -110,26 +110,14 @@ function isSessionFailure(err: unknown): boolean {
   );
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const t = setTimeout(
-      () => reject(new NotificationsError('timeout', `${what} timed out after ${Math.round(ms / 1000)}s`)),
-      ms,
-    );
-    p.then(
-      (v) => {
-        clearTimeout(t);
-        resolve(v);
-      },
-      (e: unknown) => {
-        clearTimeout(t);
-        reject(e);
-      },
-    );
-  });
-}
+type ErrorBody = { error?: string; detail?: string; message?: string; Message?: string; routeKey?: string };
 
-type ErrorBody = { error?: string; detail?: string; message?: string };
+/** An API-side 403 for stale SigV4 credentials (the temp creds outlived the
+ *  session): API Gateway says the security token / signature has expired. */
+function isExpiredCredentialBody(body: ErrorBody): boolean {
+  const text = `${body.message ?? ''} ${body.Message ?? ''} ${body.detail ?? ''}`;
+  return /security token included in the request is expired|signature (?:has )?expired|token (?:has |is )?expired/i.test(text);
+}
 
 async function readErrorBody(res: Response): Promise<ErrorBody> {
   try {
@@ -140,17 +128,18 @@ async function readErrorBody(res: Response): Promise<ErrorBody> {
   }
 }
 
-async function call(
+async function exchange(
   path: string,
   method: 'GET' | 'POST',
-  timeoutMs: number = NOTIFICATIONS_TIMEOUT_MS,
+  what: string,
+  signal: AbortSignal,
 ): Promise<unknown> {
-  assertEnabled();
   const route = path.split('?')[0];
-  const what = `agents-api ${method} ${route}`;
   let res: Response;
   try {
-    res = await withTimeout(signedFetch(`${WORKFORCE_AGENTS_API_BASE}${path}`, { method }), timeoutMs, what);
+    // aws4fetch copies `init` (signal included) onto every signed Request,
+    // so the abort reaches the in-flight fetch and its 5xx retry loop.
+    res = await signedFetch(`${WORKFORCE_AGENTS_API_BASE}${path}`, { method, signal });
   } catch (err) {
     if (err instanceof NotificationsError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
@@ -161,22 +150,66 @@ async function call(
   }
   if (!res.ok) {
     const body = await readErrorBody(res);
-    const handlerNotFound = res.status === 404 && body.error === 'not_found';
-    // The handler answers an unknown row with its own {"error":"not_found"};
-    // any other 404 body (API Gateway's {"message":"Not Found"}) — or a 404
-    // on the list read itself — means the route isn't there.
+    const detail = [body.error, body.detail ?? body.message ?? body.Message].filter(Boolean).join(' · ');
+    if (res.status === 403 && isExpiredCredentialBody(body)) {
+      throw new NotificationsError('auth', `Your operator session has expired — sign in again. (${what} → 403 · ${detail})`, 403);
+    }
+    // The handler answers an unknown ROW with {"error":"not_found"}. Its
+    // catch-all for an unknown ROUTE says not_found too but names the
+    // `routeKey`; API Gateway's own miss is {"message":"Not Found"}. Only
+    // the first is an expired row; a 404 on the list read is always a
+    // missing route.
     const isList = method === 'GET' && route === '/notifications';
-    const hint =
-      res.status === 404 && (isList || !handlerNotFound) ? ' · the notifications route is not deployed on this API' : '';
-    const detail = [body.error, body.detail ?? body.message].filter(Boolean).join(' · ');
+    const rowGone = res.status === 404 && body.error === 'not_found' && body.routeKey === undefined && !isList;
+    const hint = res.status === 404 && !rowGone ? ' · the notifications route is not deployed on this API' : '';
     const message = `${what} → ${res.status}${hint}${detail ? ` · ${detail}` : ''}`;
-    throw new NotificationsError(handlerNotFound && !isList ? 'gone' : 'http', message, res.status);
+    throw new NotificationsError(rowGone ? 'gone' : 'http', message, res.status);
   }
   try {
     return await res.json();
-  } catch {
+  } catch (err) {
+    if (signal.aborted) throw err; // the deadline wins; reported by `call`
     throw new NotificationsError('contract', `${what} returned a non-JSON body`);
   }
+}
+
+/** One request with a hard deadline covering the credential exchange, the
+ *  fetch (and its retries) AND the body read. On expiry the request is
+ *  aborted and the call rejects with kind `timeout`. */
+async function call(
+  path: string,
+  method: 'GET' | 'POST',
+  timeoutMs: number = NOTIFICATIONS_TIMEOUT_MS,
+): Promise<unknown> {
+  assertEnabled();
+  const what = `agents-api ${method} ${path.split('?')[0]}`;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new NotificationsError('timeout', `${what} timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+  });
+  const work = exchange(path, method, what, controller.signal);
+  work.catch(() => {}); // a late rejection after the deadline is expected
+  try {
+    return await Promise.race([work, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Errors after which the server-side effect of a write is unknown: it may
+ *  or may not have been applied. The page reloads instead of assuming. */
+export function outcomeUnknown(err: unknown): boolean {
+  if (!(err instanceof NotificationsError)) return true;
+  return (
+    err.kind === 'timeout' ||
+    err.kind === 'network' ||
+    err.kind === 'contract' ||
+    (err.kind === 'http' && (err.status ?? 0) >= 500)
+  );
 }
 
 function clampLimit(limit: number): number {
@@ -297,6 +330,9 @@ export const UNREAD_CACHE_MS = 30_000;
 export const UNREAD_TIMEOUT_MS = 10_000;
 
 let unreadCache: { at: number; state: UnreadState } | null = null;
+/** Bumped by every announce. A read that started before the latest
+ *  announce is stale by construction and is dropped (cache included). */
+let announceEpoch = 0;
 
 export function cachedUnread(now: number = Date.now()): UnreadState | null {
   return unreadCache && now - unreadCache.at < UNREAD_CACHE_MS ? unreadCache.state : null;
@@ -304,17 +340,28 @@ export function cachedUnread(now: number = Date.now()): UnreadState | null {
 
 export function resetUnreadCache(): void {
   unreadCache = null;
+  announceEpoch = 0;
 }
 
-/** Read the bell state from the API (no cache lookup; caches a success). */
-export async function loadUnreadState(): Promise<UnreadState> {
+/**
+ * Read the bell state from the API (no cache lookup). Resolves `null` when
+ * the result is superseded — the page announced a count while this read
+ * was in flight — so the caller keeps the announced value. A success is
+ * cached; a failure CLEARS the cache, so a later navigation cannot bring an
+ * old number back in place of the degraded marker.
+ */
+export async function loadUnreadState(): Promise<UnreadState | null> {
   if (!notificationsEnabled()) return { kind: 'off' };
+  const epoch = announceEpoch;
   try {
     const count = await fetchUnreadCount({ timeoutMs: UNREAD_TIMEOUT_MS });
+    if (epoch !== announceEpoch) return null;
     const state: UnreadState = { kind: 'count', count };
     unreadCache = { at: Date.now(), state };
     return state;
   } catch (err) {
+    if (epoch !== announceEpoch) return null;
+    unreadCache = null;
     return { kind: 'unavailable', message: err instanceof Error ? err.message : String(err) };
   }
 }
@@ -322,12 +369,29 @@ export async function loadUnreadState(): Promise<UnreadState> {
 /** The page tells the bell the unread count it now knows. */
 export function announceNotificationsChanged(unread: number): void {
   const count = Math.max(0, Math.trunc(unread));
+  announceEpoch += 1;
   unreadCache = { at: Date.now(), state: { kind: 'count', count } };
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
       new CustomEvent<{ unread: number }>(NOTIFICATIONS_CHANGED_EVENT, { detail: { unread: count } }),
     );
   }
+}
+
+/** Screen-reader / label phrase for a bell state ('' = nothing to say). */
+export function unreadPhrase(state: UnreadState | null): string {
+  if (state?.kind === 'unavailable') return 'unread count unavailable';
+  if (state?.kind === 'count') {
+    const b = formatUnreadBadge(state.count);
+    return b ? `${b} unread ${state.count === 1 ? 'notification' : 'notifications'}` : '';
+  }
+  return '';
+}
+
+/** Accessible name of the phone menu button for a bell state. */
+export function menuButtonLabel(state: UnreadState | null): string {
+  const phrase = unreadPhrase(state);
+  return phrase ? `Open menu, ${phrase}` : 'Open menu';
 }
 
 // ── Pure helpers ────────────────────────────────────────────────────────
@@ -408,4 +472,94 @@ export function classifyLink(link: string): LinkKind {
     /* not a URL */
   }
   return { kind: 'text', text: v };
+}
+
+// ── Page state (pure reducer) ───────────────────────────────────────────
+//
+// Every async result on /notifications is applied through this reducer,
+// tagged with the generation (one per full load) it started under. A
+// result from an older generation is dropped, and nothing but `loaded` /
+// `loadFailed` can act while a load is in flight — so a late mark-read can
+// neither turn a reloading list into a false "No notifications" nor
+// decrement a freshly loaded server count, and a late load-more can't
+// resurrect rows or read-states from before a reload.
+//
+// Unread bookkeeping: the server's `unread` (an eventually consistent
+// count over ALL rows, loaded or not) is adopted once per full load; after
+// that the page adjusts it only for its own confirmed actions. Load-more
+// never touches it: the rows it brings in were already in that count, and
+// its own `unread` may lag behind this page's mark-reads.
+
+export interface InboxState {
+  gen: number;
+  status: 'loading' | 'ready' | 'error';
+  /** Empty unless `status === 'ready'`. */
+  items: WorkforceNotification[];
+  unread: number;
+  cursor: string | null;
+  error: unknown;
+}
+
+export type InboxAction =
+  | { type: 'load'; gen: number }
+  /** `unreadOverride` — the count to use instead of the server's (after a
+   *  confirmed read-all the index may still report the old number). */
+  | { type: 'loaded'; gen: number; page: NotificationsPage; unreadOverride?: number }
+  | { type: 'loadFailed'; gen: number; error: unknown }
+  | { type: 'more'; gen: number; page: NotificationsPage }
+  | { type: 'read'; gen: number; id: string; readAt: string }
+  | { type: 'gone'; gen: number; id: string }
+  | { type: 'allRead'; gen: number; readAt: string };
+
+export const INBOX_INITIAL: InboxState = { gen: 0, status: 'loading', items: [], unread: 0, cursor: null, error: null };
+
+export function countUnread(list: ReadonlyArray<WorkforceNotification>): number {
+  return list.filter((n) => n.read_at === null).length;
+}
+
+export function inboxReducer(state: InboxState, action: InboxAction): InboxState {
+  if (action.type === 'load') {
+    return { gen: action.gen, status: 'loading', items: [], unread: state.unread, cursor: null, error: null };
+  }
+  if (action.gen !== state.gen) return state;
+  switch (action.type) {
+    case 'loaded':
+      if (state.status !== 'loading') return state;
+      return {
+        ...state,
+        status: 'ready',
+        items: action.page.notifications,
+        unread: Math.max(0, action.unreadOverride ?? action.page.unread),
+        cursor: action.page.next_cursor,
+        error: null,
+      };
+    case 'loadFailed':
+      if (state.status !== 'loading') return state;
+      return { ...state, status: 'error', items: [], cursor: null, error: action.error };
+    default:
+      break;
+  }
+  if (state.status !== 'ready') return state;
+  switch (action.type) {
+    case 'more':
+      return { ...state, items: appendPage(state.items, action.page.notifications), cursor: action.page.next_cursor };
+    case 'read': {
+      const row = state.items.find((n) => n.id === action.id);
+      if (!row || row.read_at !== null) return state; // idempotent: never decrement twice
+      return { ...state, items: withRead(state.items, action.id, action.readAt), unread: Math.max(0, state.unread - 1) };
+    }
+    case 'gone': {
+      const row = state.items.find((n) => n.id === action.id);
+      if (!row) return state;
+      return {
+        ...state,
+        items: withoutNotification(state.items, action.id),
+        unread: row.read_at === null ? Math.max(0, state.unread - 1) : state.unread,
+      };
+    }
+    case 'allRead':
+      return { ...state, items: withAllRead(state.items, action.readAt), unread: 0 };
+    default:
+      return state;
+  }
 }

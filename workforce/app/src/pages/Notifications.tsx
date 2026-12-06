@@ -10,33 +10,35 @@
 // "No notifications" only ever means the API answered with zero rows. An
 // expired operator session gets a sign-in action, not just Retry.
 //
-// The unread count shown here is the page's own bookkeeping after the first
-// read: the backend count is eventually consistent, so after a mark-read the
-// page trusts what it just did and publishes that number to the bell
-// (announceNotificationsChanged) instead of re-reading a stale index.
+// State lives in one reducer (lib/notifications `inboxReducer`): every async
+// result is applied there, tagged with the load generation it started under,
+// so stale results are dropped instead of overwriting newer state. The
+// unread count is the server's per full load, then the page's own confirmed
+// actions; each change is published to the bell. A write whose outcome is
+// unknown (timeout, network, 5xx) reloads rather than guessing.
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState, type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import WorkforceLayout from '../components/WorkforceLayout';
 import { LoadingRegion, Skeleton, SkeletonText } from '../components/Skeleton';
 import { fmtUtc } from '../lib/datetime';
 import { signIn } from '../lib/auth';
 import {
+  INBOX_INITIAL,
   NOTIFICATIONS_LIMIT_DEFAULT,
   NotificationsError,
   SEVERITIES,
   announceNotificationsChanged,
-  appendPage,
   classifyLink,
+  countUnread,
   fetchNotifications,
   filterNotifications,
+  inboxReducer,
   isAuthError,
   markAllNotificationsRead,
   markNotificationRead,
+  outcomeUnknown,
   relativeTime,
-  withAllRead,
-  withRead,
-  withoutNotification,
   type NotificationSeverity,
   type SeverityFilter,
   type WorkforceNotification,
@@ -73,97 +75,99 @@ function plural(n: number, one: string, many: string): string {
 }
 
 export default function Notifications() {
-  const [items, setItems] = useState<WorkforceNotification[] | null>(null);
-  const [unread, setUnreadState] = useState(0);
-  const unreadRef = useRef(0);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<Problem | null>(null);
+  const [state, dispatch] = useReducer(inboxReducer, INBOX_INITIAL);
+  // Latest committed state for click handlers (generation, known unread).
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const genCounter = useRef(0);
+
   const [actionError, setActionError] = useState<Problem | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadingMoreGen, setLoadingMoreGen] = useState<number | null>(null);
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const [markingAll, setMarkingAll] = useState(false);
   const [severity, setSeverity] = useState<SeverityFilter>('all');
   const [unreadOnly, setUnreadOnly] = useState(false);
-  // Bumped by every full (re)load; a load-more that started under an older
-  // generation drops its result instead of appending to the new list.
-  const generation = useRef(0);
 
-  const setUnread = useCallback((n: number) => {
-    const v = Math.max(0, n);
-    unreadRef.current = v;
-    setUnreadState(v);
-  }, []);
-
-  const load = useCallback(() => {
-    const gen = ++generation.current;
-    setItems(null);
-    setLoadError(null);
+  /** Start a full load under a new generation. Every in-flight result from
+   *  an older generation is dropped by the reducer. */
+  const load = useCallback((opts: { afterReadAll?: boolean } = {}) => {
+    const gen = ++genCounter.current;
+    dispatch({ type: 'load', gen });
     setActionError(null);
-    setLoadingMore(false);
-    fetchNotifications({ limit: NOTIFICATIONS_LIMIT_DEFAULT })
-      .then((p) => {
-        if (gen !== generation.current) return;
-        setItems(p.notifications);
-        setUnread(p.unread);
-        setCursor(p.next_cursor);
-      })
-      .catch((err) => {
-        if (gen !== generation.current) return;
-        setLoadError(toProblem(err));
-      });
-  }, [setUnread]);
+    fetchNotifications({ limit: NOTIFICATIONS_LIMIT_DEFAULT }).then(
+      (page) =>
+        dispatch({
+          type: 'loaded',
+          gen,
+          page,
+          // After a confirmed read-all, rows read before it are read; only
+          // what arrived since (at the top) can be unread — the index count
+          // may still report the pre-read-all number.
+          ...(opts.afterReadAll ? { unreadOverride: countUnread(page.notifications) } : {}),
+        }),
+      (error: unknown) => dispatch({ type: 'loadFailed', gen, error }),
+    );
+  }, []);
 
   useEffect(() => {
     document.title = `${SITE_DISPLAY_NAME} — Notifications`;
     load();
   }, [load]);
 
+  // The bell follows the page: every fresh load and every confirmed local
+  // change publishes the page's count (which also supersedes any bell read
+  // already in flight).
+  useEffect(() => {
+    if (state.status === 'ready') announceNotificationsChanged(state.unread);
+  }, [state.status, state.gen, state.unread]);
+
   function retry(): void {
     setNotice(null);
     load();
   }
 
+  /** A write failed in a way that leaves its effect unknown: don't pretend
+   *  nothing happened — reload and say so. */
+  function reloadAfterUnknown(what: string, err: unknown): void {
+    const message = err instanceof Error ? err.message : String(err);
+    load();
+    setNotice(`Could not confirm whether ${what} (${message}). The list was reloaded to show the current state.`);
+  }
+
   async function loadMore(): Promise<void> {
-    if (!cursor || loadingMore || items === null) return;
-    const gen = generation.current;
-    setLoadingMore(true);
+    const { gen, cursor, status } = stateRef.current;
+    if (!cursor || status !== 'ready' || loadingMoreGen === gen) return;
+    setLoadingMoreGen(gen);
     setActionError(null);
     try {
-      const p = await fetchNotifications({ limit: NOTIFICATIONS_LIMIT_DEFAULT, cursor });
-      if (gen !== generation.current) return;
-      const next = appendPage(items, p.notifications);
-      const added = next.length - items.length;
-      setItems(next);
-      // The server count is eventually consistent: only let it raise the
-      // number when this page actually brought new rows in.
-      setUnread(added > 0 ? p.unread : Math.min(unreadRef.current, p.unread));
-      setCursor(p.next_cursor);
+      const page = await fetchNotifications({ limit: NOTIFICATIONS_LIMIT_DEFAULT, cursor });
+      dispatch({ type: 'more', gen, page });
     } catch (err) {
-      if (gen !== generation.current) return;
-      setActionError(toProblem(err, 'Could not load older notifications: '));
+      if (gen === stateRef.current.gen) setActionError(toProblem(err, 'Could not load older notifications: '));
     } finally {
-      if (gen === generation.current) setLoadingMore(false);
+      setLoadingMoreGen((g) => (g === gen ? null : g));
     }
   }
 
   async function markRead(n: WorkforceNotification): Promise<void> {
-    if (n.read_at !== null || busy.has(n.id)) return;
+    const { gen, items } = stateRef.current;
+    const row = items.find((x) => x.id === n.id);
+    if (!row || row.read_at !== null || busy.has(n.id)) return;
     setBusy((s) => new Set(s).add(n.id));
     setActionError(null);
     setNotice(null);
     try {
       const r = await markNotificationRead(n.id);
-      setItems((prev) => withRead(prev ?? [], n.id, r.read_at));
-      setUnread(unreadRef.current - 1);
-      announceNotificationsChanged(unreadRef.current);
+      dispatch({ type: 'read', gen, id: n.id, readAt: r.read_at });
     } catch (err) {
+      if (gen !== stateRef.current.gen) return;
       if (err instanceof NotificationsError && err.kind === 'gone') {
         // Expired by TTL between the list read and the click.
-        setItems((prev) => withoutNotification(prev ?? [], n.id));
-        setUnread(unreadRef.current - 1);
-        announceNotificationsChanged(unreadRef.current);
+        dispatch({ type: 'gone', gen, id: n.id });
         setNotice(`"${n.title}" had already expired and was removed.`);
+      } else if (outcomeUnknown(err)) {
+        reloadAfterUnknown(`"${n.title}" was marked read`, err);
       } else {
         setActionError(toProblem(err, 'Could not mark the notification read: '));
       }
@@ -177,33 +181,41 @@ export default function Notifications() {
   }
 
   async function markAll(): Promise<void> {
-    const known = unreadRef.current;
+    const { gen, unread: known } = stateRef.current;
     setMarkingAll(true);
     setActionError(null);
     setNotice(null);
     try {
       const marked = await markAllNotificationsRead();
-      setUnread(0);
-      announceNotificationsChanged(0);
-      if (marked > known) {
-        // Rows arrived after this page loaded and were marked with the rest —
-        // reload so the operator sees them (with their server read_at).
-        load();
-        const extra = marked - known;
-        setNotice(`${plural(extra, 'new notification', 'new notifications')} arrived and ${extra === 1 ? 'was' : 'were'} also marked read.`);
+      if (marked > known || gen !== stateRef.current.gen) {
+        // Rows arrived after this page loaded and were marked with the rest
+        // (or the list was reloaded meanwhile) — reload so the operator sees
+        // them, with their server read_at.
+        load({ afterReadAll: true });
+        if (marked > known) {
+          const extra = marked - known;
+          setNotice(
+            `${plural(extra, 'new notification', 'new notifications')} arrived and ${extra === 1 ? 'was' : 'were'} also marked read.`,
+          );
+        }
       } else {
         // read-all returns no per-row timestamp; the click time stands in.
-        setItems((prev) => withAllRead(prev ?? [], new Date().toISOString()));
+        dispatch({ type: 'allRead', gen, readAt: new Date().toISOString() });
       }
     } catch (err) {
-      setActionError(toProblem(err, 'Could not mark all notifications read: '));
+      if (outcomeUnknown(err)) reloadAfterUnknown('all notifications were marked read', err);
+      else setActionError(toProblem(err, 'Could not mark all notifications read: '));
     } finally {
       setMarkingAll(false);
     }
   }
 
-  const visible = items ? filterNotifications(items, { severity, unreadOnly }) : [];
+  const { items, unread, cursor } = state;
+  const ready = state.status === 'ready';
+  const visible = ready ? filterNotifications(items, { severity, unreadOnly }) : [];
   const filtered = severity !== 'all' || unreadOnly;
+  const caughtUp = unreadOnly && severity === 'all' && visible.length === 0 && (unread === 0 || !cursor);
+  const loadingMore = loadingMoreGen === state.gen;
 
   return (
     <WorkforceLayout>
@@ -218,7 +230,7 @@ export default function Notifications() {
               Failures and signals from the workforce — a cadence run that threw, a queue that stalled.
             </p>
           </div>
-          {items !== null && items.length > 0 && (
+          {ready && items.length > 0 && (
             <div className="flex items-center gap-3 shrink-0">
               <span aria-live="polite" className="font-wfmono text-[10px] uppercase tracking-[0.14em] text-wf-on-surface-variant">
                 {unread} unread
@@ -241,9 +253,9 @@ export default function Notifications() {
           </div>
         )}
 
-        {loadError ? (
-          <ErrorPanel problem={loadError} onRetry={retry} />
-        ) : items === null ? (
+        {state.status === 'error' ? (
+          <ErrorPanel problem={toProblem(state.error)} onRetry={retry} />
+        ) : !ready ? (
           <NotificationListSkeleton />
         ) : (
           <>
@@ -274,6 +286,16 @@ export default function Notifications() {
             {items.length === 0 ? (
               <EmptyNote title="No notifications">
                 The workforce has not raised anything. Failures and stalls will appear here as they happen.
+              </EmptyNote>
+            ) : caughtUp ? (
+              <EmptyNote title="All caught up — no unread notifications">
+                <button
+                  type="button"
+                  onClick={() => setUnreadOnly(false)}
+                  className="mt-1 font-wfmono text-[10px] uppercase tracking-[0.12em] px-3 py-1.5 rounded-full border border-wf-outline-variant text-wf-on-surface-variant hover:bg-wf-surface-container"
+                >
+                  Show all notifications
+                </button>
               </EmptyNote>
             ) : visible.length === 0 ? (
               <EmptyNote title="Nothing matches these filters">
@@ -362,7 +384,7 @@ function NotificationRow({ n, busy, onMarkRead }: { n: WorkforceNotification; bu
             {sev.label}
           </span>
           {isUnread && (
-            <span className="font-wfmono text-[9px] uppercase tracking-[0.14em] px-1.5 py-0.5 rounded-full bg-wf-primary text-wf-on-primary">
+            <span className="font-wfmono text-[9px] uppercase tracking-[0.14em] px-1.5 py-0.5 rounded-full border border-wf-primary text-wf-primary">
               Unread
             </span>
           )}
@@ -425,12 +447,13 @@ function NotificationRow({ n, busy, onMarkRead }: { n: WorkforceNotification; bu
               <dt className="uppercase tracking-[0.12em]">Link</dt>
               <dd className="min-w-0 truncate max-w-[22rem]">
                 {link.kind === 'internal' ? (
-                  <Link to={link.to} className="text-wf-primary underline underline-offset-2 hover:opacity-80">
+                  <Link to={link.to} title={link.to} className="text-wf-primary underline underline-offset-2 hover:opacity-80">
                     {link.to}
                   </Link>
                 ) : link.kind === 'external' ? (
                   <a
                     href={link.href}
+                    title={link.href}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="text-wf-primary underline underline-offset-2 hover:opacity-80"
@@ -438,7 +461,7 @@ function NotificationRow({ n, busy, onMarkRead }: { n: WorkforceNotification; bu
                     {link.href}
                   </a>
                 ) : (
-                  <span>{link.text}</span>
+                  <span title={link.text}>{link.text}</span>
                 )}
               </dd>
             </div>
