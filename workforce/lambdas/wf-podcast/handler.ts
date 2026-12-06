@@ -51,6 +51,8 @@ import {
 import { getSecret } from "../shared/secrets.js";
 import { buildPodcastRss, type PodcastEpisode } from "./rss.js";
 import { podcastBacklog } from "./backlog.js";
+import { daysSince, podcastStallVerdict, type PodcastStallVerdict } from "./stall.js";
+import { notify } from "../shared/notify.js";
 import {
   DEFAULT_MODEL,
   DEFAULT_HISS_LIMITS,
@@ -144,6 +146,9 @@ export function envInt(name: string, fallback: number, min: number): number {
   return n;
 }
 const BATCH_LIMIT = envInt("PODCAST_BATCH_LIMIT", 5, 1);
+// Days an uncovered analysis article may wait, with nothing in flight, before
+// /podcast/publish calls the queue stalled (stall.ts; ML-041).
+const STALL_DAYS = envInt("PODCAST_STALL_DAYS", 4, 1);
 
 // Show-level Spotify metadata. Cover art + an owner email are required for a
 // publishable show; defaults point at the CloudFront-served cover.
@@ -612,11 +617,54 @@ async function publish(): Promise<ProxyResult> {
 
   // Always rebuild the feed so newly-published episodes appear for Spotify.
   const feed = await buildRss();
-  const feedBody = JSON.parse(feed.body) as { feedUrl?: string; episodes?: number };
+  const feedBody = JSON.parse(feed.body) as { feedUrl?: string; episodes?: number; lastPublishedAt?: string | null };
   // Backlog as read before this run's flips: the pipeline turns red on a
   // stalled queue from it (publish.mjs; backlog.ts explains why).
-  const backlog = podcastBacklog(pages, Date.now(), { text: propText, slug: pageSlug });
-  return json(200, { published, feedUrl: feedBody.feedUrl, episodes: feedBody.episodes, backlog });
+  const nowMs = Date.now();
+  const backlog = podcastBacklog(pages, nowMs, { text: propText, slug: pageSlug });
+  // The stall rule lives in stall.ts only: publish.mjs turns `stall` into its
+  // exit code, and the operator notification below reads the same verdict.
+  // days_since_last_publish is the time signal: the age of the newest episode
+  // in the feed just rebuilt (null = unknown, which the rule treats as not
+  // recent).
+  const stall = podcastStallVerdict(backlog, {
+    publishedCount: published.length,
+    stallDays: STALL_DAYS,
+    daysSinceLastPublish: daysSince(feedBody.lastPublishedAt, nowMs),
+  });
+  const response = json(200, { published, feedUrl: feedBody.feedUrl, episodes: feedBody.episodes, backlog, stall });
+  // Notify LAST, after the response is built: notify() never throws and is
+  // bounded to NOTIFY_TIME_BUDGET_MS (3 s), so it cannot change the response
+  // or push this route past the HTTP API's 30 s integration window.
+  await notifyStall(stall);
+  return response;
+}
+
+/** One notification per verdict kind per UTC day (notify de-duplicates and
+ *  never throws). A stall is an `error` (e-mailed); scripts waiting for the
+ *  operator's approval are `info`. */
+async function notifyStall(stall: PodcastStallVerdict): Promise<void> {
+  if (stall.state === "stalled") {
+    await notify({
+      severity: "error",
+      source: "podcast-stall",
+      title: "Podcast queue stalled",
+      body: stall.message,
+      dedupe_key: "podcast-stall",
+      agent_slug: null,
+      link: null,
+    });
+  } else if (stall.state === "awaiting-approval") {
+    await notify({
+      severity: "info",
+      source: "podcast-approval",
+      title: "Podcast scripts wait for approval",
+      body: stall.message,
+      dedupe_key: "podcast-awaiting-approval",
+      agent_slug: null,
+      link: null,
+    });
+  }
 }
 
 // ── Story 6: build RSS ───────────────────────────────────────────────────────
@@ -803,7 +851,12 @@ async function buildRss(): Promise<ProxyResult> {
     CacheControl: "max-age=300",
   }));
 
-  return json(200, { feedUrl: feedSelfUrl, episodes: episodes.length });
+  // The newest pubDate is the last publish time (a pubDate is fixed when the
+  // episode first enters the feed); publish() feeds its age to the stall rule.
+  // null when the feed has no episode or the newest date does not parse.
+  const newestMs = episodes.length > 0 ? epoch(episodes[0]!.pubDate) : 0;
+  const lastPublishedAt = newestMs > 0 ? new Date(newestMs).toISOString() : null;
+  return json(200, { feedUrl: feedSelfUrl, episodes: episodes.length, lastPublishedAt });
 }
 
 // ── Router ───────────────────────────────────────────────────────────────────
