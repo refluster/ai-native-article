@@ -421,6 +421,21 @@ describe("wf-podcast publish: the stall verdict", () => {
     expect(notifySpy.mock.calls[0]![0]).toMatchObject({ severity: "info", source: "podcast-approval" });
   });
 
+  it("reports articles passed over for a newer one in flight, with one warning (#942)", async () => {
+    pages = [
+      analysis("3e3d0f0b-e61e-8101-aaaa-a1a1a1a1a1a1", "2026-11-17T00:00:00Z"),
+      { ...analysis("3e3d0f0b-e61e-8102-bbbb-b2b2b2b2b2b2", "2026-11-25T00:00:00Z"), properties: {
+        ...analysis("3e3d0f0b-e61e-8102-bbbb-b2b2b2b2b2b2", "2026-11-25T00:00:00Z").properties, ...status("script-ready"),
+      } },
+    ];
+    const r = await post("/podcast/publish");
+    expect(r.json.steppedPast.count).toBe(1);
+    expect(r.json.steppedPast.rows[0].slug).toBe(r.json.backlog.oldestUncoveredSlug);
+    const warning = notifySpy.mock.calls.map((c) => c[0] as Record<string, unknown>).find((n) => n.severity === "warning");
+    expect(warning).toMatchObject({ source: "podcast-sources", dedupe_key: "podcast-stepped-past", agent_slug: null });
+    expect(String(warning!.body)).toMatch(/^1 analysis article\(s\) older than/);
+  });
+
   it("stays quiet on a healthy queue", async () => {
     pages = [analysis("3e3d0f0b-e61e-8101-aaaa-a1a1a1a1a1a1", new Date().toISOString())];
     const r = await post("/podcast/publish");
