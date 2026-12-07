@@ -30,6 +30,22 @@ export interface PodcastBacklog {
 const LIVE_STATUSES = new Set(["ready", "published"]);
 const DAY_MS = 86_400_000;
 
+export type PodcastStage = "uncovered" | "uncitable" | "script-ready" | "approved" | "audio-ready" | "other";
+
+/** Where one row sits in the podcast state machine, as the picker sees it.
+ *  The single copy of the eligibility rule on this side (backlog and
+ *  stepped-past both read it). */
+export function podcastStage(p: BacklogPage, read: { text: (prop: unknown) => string }): PodcastStage {
+  const props = p.properties ?? {};
+  const pod = read.text(props.podcastStatus).trim().toLowerCase();
+  if (pod === "script-ready" || pod === "approved" || pod === "audio-ready") return pod;
+  if (pod && pod !== "none") return "other";
+  if (read.text(props.Type) !== "analysis") return "other";
+  if (!LIVE_STATUSES.has(read.text(props.Status).trim().toLowerCase())) return "other";
+  const sources = (read.text(props.SourceURLs) || read.text(props["Source Article URLs"]) || read.text(props["Source URLs"])).trim();
+  return sources ? "uncovered" : "uncitable";
+}
+
 export function podcastBacklog(
   pages: BacklogPage[],
   nowMs: number,
@@ -41,16 +57,12 @@ export function podcastBacklog(
   };
   let oldest: { at: number; page: BacklogPage } | null = null;
   for (const p of pages) {
-    const props = p.properties ?? {};
-    const pod = read.text(props.podcastStatus).trim().toLowerCase();
-    if (pod === "script-ready") { out.scriptReady += 1; continue; }
-    if (pod === "approved") { out.approved += 1; continue; }
-    if (pod === "audio-ready") { out.audioReady += 1; continue; }
-    if (pod && pod !== "none") continue;
-    if (read.text(props.Type) !== "analysis") continue;
-    if (!LIVE_STATUSES.has(read.text(props.Status).trim().toLowerCase())) continue;
-    const sources = (read.text(props.SourceURLs) || read.text(props["Source Article URLs"]) || read.text(props["Source URLs"])).trim();
-    if (!sources) { out.uncitable += 1; continue; }
+    const stage = podcastStage(p, read);
+    if (stage === "script-ready") { out.scriptReady += 1; continue; }
+    if (stage === "approved") { out.approved += 1; continue; }
+    if (stage === "audio-ready") { out.audioReady += 1; continue; }
+    if (stage === "uncitable") { out.uncitable += 1; continue; }
+    if (stage !== "uncovered") continue;
     out.uncovered += 1;
     const at = Date.parse(p.created_time ?? "");
     // A row with no readable created_time counts, but cannot be the oldest.

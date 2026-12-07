@@ -327,6 +327,33 @@ about the stage before it (ML-041).
 A run that prints `N script(s) wait for approval` is not a stall: approve them
 in Notion (`script-ready` → `approved`).
 
+### Articles passed over ("Podcast articles passed over: sources need review")
+
+The citation check (`scripts/lib/citation-urls.mjs`, shared by the picker and
+`publish-notion.mjs`) reaches a source the way the body fetch does:
+browser-like headers, `HEAD` then `GET`, and the `r.jina.ai` reader when the
+publisher answers 401/403/429 or gives no HTTP answer. A bot-walled publisher
+(TechCrunch, AP, Gartner, Axios) therefore passes when the reader can read the
+page. A 404/410 still fails, and so does a reader answer that relays an origin
+error. Changed 2026-12-07 at the operator's decision (ML-041 (c)).
+
+What still fails is stepped past, and `/podcast/publish` reports it as
+`steppedPast`: every uncovered article older than the newest one in flight
+(`script-ready`, `approved` or `audio-ready`). The picker is oldest first, so
+those were passed over when the newer one was handed out. A non-empty list
+raises one `warning` notification per UTC day (console only, not e-mailed);
+the run stays green. Nothing is stored, so the list is visible only while
+something newer is in flight, and "days old" is the article's age, an upper
+bound on how long it has waited.
+
+1. Open the article in Notion and check its `SourceURLs`; the picker's stderr
+   in the latest `podcast-script` run names the URL and the status it got.
+2. Replace the unreachable URL with a reachable copy of the same source (the
+   publisher's own syndicated copy, an archive the publisher allows, or the
+   primary document it reports on). The picker probes again on the next fire.
+3. If the source is truly gone and nothing replaces it, the article cannot be
+   podcast in line with ADR-0016; leave it and say so in the feed.
+
 A run red with exit 3 and "the publish response carries no stall verdict"
 means the deployed `wf-podcast` predates the verdict (the window between a
 merge and the data-plane deploy). The publish succeeded; re-run the pipeline

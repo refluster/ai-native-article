@@ -13,12 +13,23 @@
 // that scope explicitly alongside a passing verdict, per the issue's item 2
 // ("the green verdict should say what it did not check").
 //
-// Kept host-agnostic and dependency-free like source-fetch.mjs: HEAD first
-// (cheap, no body download), falling back to GET only when a server rejects
-// HEAD outright (405/501 are common for exactly this reason).
+// Kept host-agnostic and dependency-free like source-fetch.mjs, and reaching a
+// source the same way the body fetch does (ML-041 (c), operator decision
+// 2026-12-07): browser-like headers, HEAD first (cheap, no body download), GET
+// when HEAD gets anything but a 2xx, and — only when the publisher refuses the
+// request itself (401/403/429) or no HTTP answer comes back — the same
+// r.jina.ai reader fetchSourceBody falls back to. Before this the guard sent a
+// bare HEAD with no user agent, so a publisher's bot wall (TechCrunch, AP,
+// Gartner, Axios) read as a dead link and the article behind it was stepped
+// past on every fire while the body fetch read the same page fine. A 404/410
+// is still a dead link: the reader is never asked to vouch for it, and a
+// reader answer that relays an origin error ("Target URL returned error") is
+// not a resolution either.
 
 import { ensureProxyAwareEntry } from "./proxy-bootstrap.mjs";
 ensureProxyAwareEntry(import.meta.url);
+
+import { REQUEST_HEADERS } from "./source-fetch.mjs";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 // Trailing punctuation a sentence/markdown wraps a URL in, never part of it.
@@ -86,19 +97,49 @@ async function defaultProxyBlockProbe(url, { withinMs = 30_000 } = {}) {
   }
 }
 
-async function resolves(url, { timeoutMs, fetchImpl, probeProxyBlock = defaultProxyBlockProbe }) {
+// Statuses that say "this publisher refused the request", not "this page does
+// not exist": the cases a bot wall produces and a reader can see past.
+const REFUSED = new Set([401, 403, 429]);
+// The reader relays an origin failure inside an otherwise ordinary answer.
+const READER_RELAYED_ERROR = /Target URL returned error|AbuseAlleviationError|"status"\s*:\s*40305/;
+
+const isTimeout = (err) => err?.name === "AbortError" || err?.name === "TimeoutError";
+
+async function request(fetchImpl, url, method, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    let res = await fetchImpl(url, { method: "HEAD", redirect: "follow", signal: controller.signal });
-    if (res.status === 405 || res.status === 501) {
-      // Some servers (correctly) reject HEAD; GET is the honest fallback.
-      res = await fetchImpl(url, { method: "GET", redirect: "follow", signal: controller.signal });
+    return await fetchImpl(url, { method, redirect: "follow", headers: REQUEST_HEADERS, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Does the r.jina.ai reader reach `url`? A 2xx whose body carries no relayed
+ *  origin error counts; anything else (including a throw) does not. */
+async function readerReaches(url, { timeoutMs, fetchImpl }) {
+  try {
+    const res = await request(fetchImpl, `https://r.jina.ai/${encodeURI(url)}`, "GET", timeoutMs);
+    if (!res.ok) return false;
+    const body = typeof res.text === "function" ? await res.text().catch(() => "") : "";
+    return body.trim().length > 0 && !READER_RELAYED_ERROR.test(body);
+  } catch {
+    return false;
+  }
+}
+
+async function resolves(url, { timeoutMs, fetchImpl, probeProxyBlock = defaultProxyBlockProbe }) {
+  let res;
+  try {
+    res = await request(fetchImpl, url, "HEAD", timeoutMs);
+    if (!res.ok) {
+      // Many servers reject or mis-answer HEAD (405/501, but also a bot wall
+      // that only lets a GET through); GET is the honest second look.
+      res = await request(fetchImpl, url, "GET", timeoutMs);
     }
-    return { url, ok: res.ok, status: res.status };
   } catch (err) {
-    const timedOut = err?.name === "AbortError";
-    if (timedOut) return { url, ok: false, status: "timeout" };
+    if (await readerReaches(url, { timeoutMs, fetchImpl })) return { url, ok: true, status: 200, via: "reader" };
+    if (isTimeout(err)) return { url, ok: false, status: "timeout" };
     // The probe is a best-effort diagnostic add-on, not part of the check
     // itself — a broken/throwing probe (custom or default) must still leave
     // the citation gate's own verdict intact, just without the extra detail.
@@ -107,9 +148,14 @@ async function resolves(url, { timeoutMs, fetchImpl, probeProxyBlock = defaultPr
       return { url, ok: false, status: `network-policy-block, not a confirmed dead link (agent proxy: ${proxyDetail})` };
     }
     return { url, ok: false, status: `error: ${err?.message ?? err}` };
-  } finally {
-    clearTimeout(timer);
   }
+  if (res.ok) return { url, ok: true, status: res.status, via: "direct" };
+  if (REFUSED.has(res.status) && (await readerReaches(url, { timeoutMs, fetchImpl }))) {
+    return { url, ok: true, status: res.status, via: "reader" };
+  }
+  // Keep the publisher's own numeric status: podcast-queue.mjs reads a number
+  // as "the source answered", which separates a bad source from bad egress.
+  return { url, ok: false, status: res.status };
 }
 
 /**
@@ -118,7 +164,7 @@ async function resolves(url, { timeoutMs, fetchImpl, probeProxyBlock = defaultPr
  * @returns {Promise<{
  *   ok: boolean,
  *   reason?: string,
- *   checked: Array<{url: string, ok: boolean, status: number|string}>,
+ *   checked: Array<{url: string, ok: boolean, status: number|string, via?: "direct"|"reader"}>,
  * }>}
  */
 export async function verifyCitationsResolve(

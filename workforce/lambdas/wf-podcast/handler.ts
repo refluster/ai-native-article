@@ -52,6 +52,7 @@ import { getSecret } from "../shared/secrets.js";
 import { buildPodcastRss, type PodcastEpisode } from "./rss.js";
 import { podcastBacklog } from "./backlog.js";
 import { daysSince, podcastStallVerdict, type PodcastStallVerdict } from "./stall.js";
+import { podcastSteppedPast, steppedPastMessage, type PodcastSteppedPast } from "./stepped-past.js";
 import { notify } from "../shared/notify.js";
 import {
   DEFAULT_MODEL,
@@ -632,12 +633,31 @@ async function publish(): Promise<ProxyResult> {
     stallDays: STALL_DAYS,
     daysSinceLastPublish: daysSince(feedBody.lastPublishedAt, nowMs),
   });
-  const response = json(200, { published, feedUrl: feedBody.feedUrl, episodes: feedBody.episodes, backlog, stall });
+  // Articles the picker passed over for a newer one (stepped-past.ts). A
+  // report, not a failure: publish.mjs's exit code does not read it.
+  const steppedPast = podcastSteppedPast(pages, nowMs, { text: propText, slug: pageSlug });
+  const response = json(200, { published, feedUrl: feedBody.feedUrl, episodes: feedBody.episodes, backlog, stall, steppedPast });
   // Notify LAST, after the response is built: notify() never throws and is
-  // bounded to NOTIFY_TIME_BUDGET_MS (3 s), so it cannot change the response
-  // or push this route past the HTTP API's 30 s integration window.
-  await notifyStall(stall);
+  // bounded to NOTIFY_TIME_BUDGET_MS (3 s) per call, so it cannot change the
+  // response. Both calls run together so the route stays one budget inside
+  // the HTTP API's 30 s integration window.
+  await Promise.all([notifyStall(stall), notifySteppedPast(steppedPast)]);
   return response;
+}
+
+/** One `warning` per UTC day while the picker keeps passing articles over
+ *  (in the console's feed, not e-mailed: the queue still moves). */
+async function notifySteppedPast(v: PodcastSteppedPast): Promise<void> {
+  if (v.count === 0) return;
+  await notify({
+    severity: "warning",
+    source: "podcast-sources",
+    title: "Podcast articles passed over: sources need review",
+    body: steppedPastMessage(v),
+    dedupe_key: "podcast-stepped-past",
+    agent_slug: null,
+    link: null,
+  });
 }
 
 /** One notification per verdict kind per UTC day (notify de-duplicates and

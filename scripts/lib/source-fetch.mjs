@@ -74,7 +74,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36";
-const REQUEST_HEADERS = {
+/** Browser-like request headers. Shared with citation-urls.mjs so the citation
+ *  guard reaches a source the same way the body fetch does (ML-041 (c)). */
+export const REQUEST_HEADERS = {
   "user-agent": UA,
   accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/pdf;q=0.8,*/*;q=0.7",
   "accept-language": "en-US,en;q=0.9,ja;q=0.8",
