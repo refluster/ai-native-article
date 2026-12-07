@@ -360,10 +360,10 @@ test("verifyCitationsResolve never asks the reader to vouch for a 404 or 410", a
   }
 });
 
-test("verifyCitationsResolve rejects a reader answer that relays an origin error, keeping the numeric status", async () => {
+test("verifyCitationsResolve rejects a 2xx reader answer that is not the page, keeping the numeric status", async () => {
   const bodies = [
     "Warning: Target URL returned error 403: Forbidden",
-    '{"name":"AbuseAlleviationError","status":40305}',
+    "Warning: This page maybe requiring CAPTCHA, please make sure you are authorized to access this page.",
     "   ",
   ];
   for (const body of bodies) {
@@ -372,7 +372,73 @@ test("verifyCitationsResolve rejects a reader answer that relays an origin error
     assert.equal(result.ok, false, body);
     // A number, not a string: podcast-queue.mjs reads it as "the source answered".
     assert.equal(result.checked[0].status, 403);
+    assert.equal(result.checked[0].reader, "not-the-page");
+    assert.match(result.reason, /\(403; reader not-the-page\)/);
   }
+});
+
+test("verifyCitationsResolve names the reader's anonymous-access block instead of retrying it", async () => {
+  let readerCalls = 0;
+  const fetchImpl = async (url) => {
+    if (!url.startsWith(READER)) return reply(403);
+    readerCalls += 1;
+    return reply(403, '{"name":"AbuseAlleviationError","status":40305}');
+  };
+  const result = await verifyCitationsResolve("https://walled.example/anon", { fetchImpl });
+  assert.equal(result.ok, false);
+  assert.equal(result.checked[0].status, 403);
+  assert.equal(result.checked[0].reader, "anon-blocked");
+  assert.equal(readerCalls, 1);
+});
+
+test("verifyCitationsResolve retries a throttled reader once when the deadline allows", async () => {
+  let readerCalls = 0;
+  const fetchImpl = async (url) => {
+    if (!url.startsWith(READER)) return reply(403);
+    readerCalls += 1;
+    return readerCalls === 1 ? reply(429, "slow down") : reply(200, "the page");
+  };
+  const result = await verifyCitationsResolve("https://walled.example/busy", { fetchImpl, timeoutMs: 10_000 });
+  assert.equal(result.ok, true);
+  assert.equal(result.checked[0].via, "reader");
+  assert.equal(readerCalls, 2);
+});
+
+test("verifyCitationsResolve does not retry a throttled reader past the URL's deadline", async () => {
+  let readerCalls = 0;
+  const fetchImpl = async (url) => {
+    if (!url.startsWith(READER)) return reply(403);
+    readerCalls += 1;
+    return reply(429, "slow down");
+  };
+  const result = await verifyCitationsResolve("https://walled.example/busy2", { fetchImpl, timeoutMs: 1_000 });
+  assert.equal(result.ok, false);
+  assert.equal(result.checked[0].reader, "throttled");
+  assert.equal(readerCalls, 1);
+});
+
+test("verifyCitationsResolve holds ONE deadline per URL across every leg, the reader body included", async () => {
+  // HEAD and GET are refused at once; the reader answers 200 but its body
+  // never arrives. The URL must still settle at about timeoutMs.
+  const fetchImpl = async (url) => {
+    if (!url.startsWith(READER)) return reply(403);
+    return { ok: true, status: 200, text: () => new Promise(() => {}) };
+  };
+  const started = Date.now();
+  const result = await verifyCitationsResolve("https://walled.example/stall", { fetchImpl, timeoutMs: 200 });
+  const took = Date.now() - started;
+  assert.equal(result.ok, false);
+  assert.equal(result.checked[0].status, 403);
+  assert.equal(result.checked[0].reader, "timeout");
+  assert.ok(took < 1_000, `took ${took} ms`);
+});
+
+test("verifyCitationsResolve settles a hung direct leg at the deadline even if fetchImpl ignores the signal", async () => {
+  const fetchImpl = async () => new Promise(() => {});
+  const started = Date.now();
+  const result = await verifyCitationsResolve("https://hangs.example/x", { fetchImpl, timeoutMs: 100 });
+  assert.equal(result.checked[0].status, "timeout");
+  assert.ok(Date.now() - started < 1_000);
 });
 
 test("verifyCitationsResolve fails a refused URL when the reader itself is refused or throws", async () => {
@@ -397,4 +463,6 @@ test("verifyCitationsResolve accepts a direct network error when the reader reac
   });
   assert.equal(result.ok, true);
   assert.equal(result.checked[0].via, "reader");
+  // The direct leg's own answer, not a made-up 200.
+  assert.equal(result.checked[0].status, "error: fetch failed");
 });

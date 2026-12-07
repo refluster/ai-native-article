@@ -44,7 +44,8 @@
 //
 // The walk is bounded by PODCAST_PICK_MAX_CANDIDATES (default 40) and by
 // PODCAST_PICK_BUDGET_MS (default 90000); each URL gets PODCAST_PICK_URL_TIMEOUT_MS
-// (default 8000). When a bound stops the walk with nothing picked, the answer
+// (default 8000) as ONE deadline across every leg of the check (HEAD, GET and
+// the r.jina.ai reader, body reads included; citation-urls.mjs). When a bound stops the walk with nothing picked, the answer
 // is incomplete and the script exits 3 rather than reporting a skip.
 //
 // The chosen article's BODY is not returned here (it can be large); the SKILL
@@ -119,6 +120,8 @@ try {
   // article. To podcast such an article, add its SourceURLs in Notion.
   const eligible = base
     .filter((p) => sourceUrlsOf(p.properties ?? {}))
+    // Oldest first. wf-podcast/stepped-past.ts infers "passed over" from this
+    // order; change the two together.
     .sort((a, b) => (a.created_time ?? "").localeCompare(b.created_time ?? ""));
 
   // Observability (no silent caps — governance-mechanisms.md): surface HOW MANY

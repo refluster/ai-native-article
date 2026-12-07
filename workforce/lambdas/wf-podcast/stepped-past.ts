@@ -14,6 +14,14 @@
 // most days. "Days waiting" is the age of the article itself, an upper bound
 // on how long it has been passed over, not a count of failed fires.
 //
+// Known false positives, said in the message: an article that became
+// eligible only after the newer one was handed out (SourceURLs added, Status
+// flipped to ready), and one that passes now but waits its turn (the picker
+// hands out one per fire; e.g. the bot-walled backlog draining after #942).
+// The inference depends on pick-article.mjs sorting by created_time,
+// ascending; if that ordering changes (ML-041 (b) may bring
+// fewest-attempts-first), change this with it.
+//
 // /podcast/publish returns the verdict and raises a `warning` notification
 // (one per UTC day) when it is non-empty. The usual cause is a source the
 // citation check cannot reach; the operator's fix is a reachable copy of that
@@ -71,9 +79,11 @@ const MAX_BODY = 2000;
  *  under notify()'s 2000-character limit. */
 export function steppedPastMessage(v: PodcastSteppedPast): string {
   const head =
-    `${v.count} analysis article(s) older than "${v.newerInFlightSlug}" have no podcast and were passed over by the picker, ` +
-    `most often because a SourceURL does not resolve for the citation check. ` +
-    `Replace that SourceURL in Notion with a reachable copy (runbook podcast-pipeline.md §6a). Oldest first:`;
+    `${v.count} analysis article(s) older than "${v.newerInFlightSlug}" have no podcast yet. ` +
+    `The oldest-first picker handed out the newer one past them, most often because a SourceURL does not resolve for the citation check. ` +
+    `The list can also hold articles that became eligible after the newer one was handed out, or that pass now and are waiting their turn ` +
+    `(one is handed out per fire); those clear by themselves. ` +
+    `For one that stays, check the picker's stderr and replace that SourceURL in Notion with a reachable copy (runbook podcast-pipeline.md §6a). Oldest first:`;
   const lines: string[] = [];
   let used = head.length;
   for (const r of v.rows) {

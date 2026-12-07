@@ -29,7 +29,7 @@
 import { ensureProxyAwareEntry } from "./proxy-bootstrap.mjs";
 ensureProxyAwareEntry(import.meta.url);
 
-import { REQUEST_HEADERS } from "./source-fetch.mjs";
+import { REQUEST_HEADERS, classifyJinaResponse, readerUrl } from "./source-fetch.mjs";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 // Trailing punctuation a sentence/markdown wraps a URL in, never part of it.
@@ -100,62 +100,111 @@ async function defaultProxyBlockProbe(url, { withinMs = 30_000 } = {}) {
 // Statuses that say "this publisher refused the request", not "this page does
 // not exist": the cases a bot wall produces and a reader can see past.
 const REFUSED = new Set([401, 403, 429]);
-// The reader relays an origin failure inside an otherwise ordinary answer.
-const READER_RELAYED_ERROR = /Target URL returned error|AbuseAlleviationError|"status"\s*:\s*40305/;
+// A 2xx reader answer that is not the page: a relayed origin failure, or the
+// reader's own note that it hit a challenge page. (The anonymous-access block
+// is classified by classifyJinaResponse, shared with fetchSourceBody.)
+const READER_NOT_THE_PAGE = /Target URL returned error|requiring CAPTCHA/i;
+// One retry for a throttled reader, if the URL's deadline leaves room.
+const READER_RETRY_MS = 1_500;
+
+// Deliberate differences from fetchSourceBody: a 404/410 never goes to the
+// reader (the guard must not let a reader vouch for a dead page); the reader's
+// answer needs to be the page, not a groundable body (resolution, not
+// grounding — that is the body fetch's job); and everything for one URL runs
+// under ONE deadline (timeoutMs), body reads included, so a caller's per-URL
+// bound (pick-article.mjs) still holds with three legs.
 
 const isTimeout = (err) => err?.name === "AbortError" || err?.name === "TimeoutError";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function request(fetchImpl, url, method, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetchImpl(url, { method, redirect: "follow", headers: REQUEST_HEADERS, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+function abortable(promise, signal) {
+  if (signal.aborted) return Promise.reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (v) => { signal.removeEventListener("abort", onAbort); resolve(v); },
+      (e) => { signal.removeEventListener("abort", onAbort); reject(e); },
+    );
+  });
 }
 
-/** Does the r.jina.ai reader reach `url`? A 2xx whose body carries no relayed
- *  origin error counts; anything else (including a throw) does not. */
-async function readerReaches(url, { timeoutMs, fetchImpl }) {
-  try {
-    const res = await request(fetchImpl, `https://r.jina.ai/${encodeURI(url)}`, "GET", timeoutMs);
-    if (!res.ok) return false;
-    const body = typeof res.text === "function" ? await res.text().catch(() => "") : "";
-    return body.trim().length > 0 && !READER_RELAYED_ERROR.test(body);
-  } catch {
-    return false;
+function request(fetchImpl, url, method, signal) {
+  return abortable(fetchImpl(url, { method, redirect: "follow", headers: REQUEST_HEADERS, signal }), signal);
+}
+
+/** Ask the r.jina.ai reader for `url` within the URL's deadline.
+ *  @returns {Promise<"reached"|"throttled"|"anon-blocked"|"not-the-page"|string>} */
+async function askReader(url, { fetchImpl, signal, deadline }) {
+  let verdict = "error";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      if (deadline - Date.now() < READER_RETRY_MS * 2) break;
+      await sleep(READER_RETRY_MS);
+    }
+    try {
+      const res = await request(fetchImpl, readerUrl(url), "GET", signal);
+      const body = typeof res.text === "function" ? await abortable(res.text(), signal).catch((e) => {
+        if (isTimeout(e)) throw e;
+        return "";
+      }) : "";
+      if (res.ok) {
+        if (body.trim().length > 0 && !READER_NOT_THE_PAGE.test(body)) return "reached";
+        verdict = "not-the-page";
+        break;
+      }
+      const kind = classifyJinaResponse(res.status, body);
+      verdict = kind === "final" ? `refused ${res.status}` : kind;
+      if (kind !== "throttled") break;
+    } catch (err) {
+      verdict = isTimeout(err) ? "timeout" : "error";
+      break;
+    }
   }
+  return verdict;
 }
 
 async function resolves(url, { timeoutMs, fetchImpl, probeProxyBlock = defaultProxyBlockProbe }) {
-  let res;
+  // One deadline for every leg of this URL (HEAD, GET, the reader and its
+  // body), as the single controller before the reader leg was.
+  const deadline = Date.now() + timeoutMs;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const signal = controller.signal;
   try {
-    res = await request(fetchImpl, url, "HEAD", timeoutMs);
-    if (!res.ok) {
-      // Many servers reject or mis-answer HEAD (405/501, but also a bot wall
-      // that only lets a GET through); GET is the honest second look.
-      res = await request(fetchImpl, url, "GET", timeoutMs);
+    let res;
+    try {
+      res = await request(fetchImpl, url, "HEAD", signal);
+      if (!res.ok) {
+        // Many servers reject or mis-answer HEAD (405/501, but also a bot
+        // wall that only lets a GET through); GET is the honest second look.
+        res = await request(fetchImpl, url, "GET", signal);
+      }
+    } catch (err) {
+      if (isTimeout(err)) return { url, ok: false, status: "timeout" };
+      const direct = `error: ${err?.message ?? err}`;
+      const reader = await askReader(url, { fetchImpl, signal, deadline });
+      if (reader === "reached") return { url, ok: true, status: direct, via: "reader" };
+      // The probe is a best-effort diagnostic add-on, not part of the check
+      // itself — a broken/throwing probe (custom or default) must still leave
+      // the citation gate's own verdict intact, just without the extra detail.
+      const proxyDetail = await probeProxyBlock(url).catch(() => null);
+      if (proxyDetail) {
+        return { url, ok: false, status: `network-policy-block, not a confirmed dead link (agent proxy: ${proxyDetail})`, reader };
+      }
+      return { url, ok: false, status: direct, reader };
     }
-  } catch (err) {
-    if (await readerReaches(url, { timeoutMs, fetchImpl })) return { url, ok: true, status: 200, via: "reader" };
-    if (isTimeout(err)) return { url, ok: false, status: "timeout" };
-    // The probe is a best-effort diagnostic add-on, not part of the check
-    // itself — a broken/throwing probe (custom or default) must still leave
-    // the citation gate's own verdict intact, just without the extra detail.
-    const proxyDetail = await probeProxyBlock(url).catch(() => null);
-    if (proxyDetail) {
-      return { url, ok: false, status: `network-policy-block, not a confirmed dead link (agent proxy: ${proxyDetail})` };
-    }
-    return { url, ok: false, status: `error: ${err?.message ?? err}` };
+    if (res.ok) return { url, ok: true, status: res.status, via: "direct" };
+    if (!REFUSED.has(res.status)) return { url, ok: false, status: res.status };
+    const reader = await askReader(url, { fetchImpl, signal, deadline });
+    if (reader === "reached") return { url, ok: true, status: res.status, via: "reader" };
+    // Keep the publisher's own numeric status: podcast-queue.mjs reads a
+    // number as "the source answered", which separates a bad source from bad
+    // egress. `reader` says why the reader did not help (e.g. "throttled").
+    return { url, ok: false, status: res.status, reader };
+  } finally {
+    clearTimeout(timer);
   }
-  if (res.ok) return { url, ok: true, status: res.status, via: "direct" };
-  if (REFUSED.has(res.status) && (await readerReaches(url, { timeoutMs, fetchImpl }))) {
-    return { url, ok: true, status: res.status, via: "reader" };
-  }
-  // Keep the publisher's own numeric status: podcast-queue.mjs reads a number
-  // as "the source answered", which separates a bad source from bad egress.
-  return { url, ok: false, status: res.status };
 }
 
 /**
@@ -164,7 +213,9 @@ async function resolves(url, { timeoutMs, fetchImpl, probeProxyBlock = defaultPr
  * @returns {Promise<{
  *   ok: boolean,
  *   reason?: string,
- *   checked: Array<{url: string, ok: boolean, status: number|string, via?: "direct"|"reader"}>,
+ *   checked: Array<{url: string, ok: boolean, status: number|string, via?: "direct"|"reader", reader?: string}>,
+ *   // status is the direct leg's answer (number, "timeout" or an error); via
+ *   // says which leg reached the page; reader says why the reader did not.
  * }>}
  */
 export async function verifyCitationsResolve(
@@ -178,7 +229,7 @@ export async function verifyCitationsResolve(
   const checked = await Promise.all(urls.map((u) => resolves(u, { timeoutMs, fetchImpl, probeProxyBlock })));
   const failed = checked.filter((c) => !c.ok);
   if (failed.length > 0) {
-    const detail = failed.map((c) => `${c.url} (${c.status})`).join(", ");
+    const detail = failed.map((c) => `${c.url} (${c.status}${c.reader ? `; reader ${c.reader}` : ""})`).join(", ");
     return { ok: false, reason: `${failed.length}/${checked.length} citation URL(s) do not resolve: ${detail}`, checked };
   }
   return { ok: true, checked };

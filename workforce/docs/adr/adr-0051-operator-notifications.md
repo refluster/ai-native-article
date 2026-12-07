@@ -77,6 +77,14 @@ errors), and `tools-api` (interactive tool runs).
      production on 2026-12-05). An unknown last publish counts as not recent,
      so the check fails loud rather than going quiet. The notification is the
      route's last step, after the response is built.
+   - (c) **Podcast articles passed over** (added 2026-12-07, #942, ML-041
+     (c)). The same route returns `steppedPast`
+     (`wf-podcast/stepped-past.ts`, stateless): uncovered analysis articles
+     older than the newest article in flight, which the oldest-first picker
+     handed out past. A non-empty list notifies `warning` (console only, no
+     e-mail; the queue still moves), source `podcast-sources`, dedupe_key
+     `podcast-stepped-past`, so at most one a day. It runs alongside (b),
+     within the same 3 s budget.
 4. **Read API** on the agents HTTP API, served by its own function
    `wf-notifications-api` (wf-agents-api is at Lambda's 20 480-byte
    resource-policy cap — ADR-0048): `GET /notifications`,

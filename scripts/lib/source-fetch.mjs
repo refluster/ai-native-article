@@ -82,6 +82,11 @@ export const REQUEST_HEADERS = {
   "accept-language": "en-US,en;q=0.9,ja;q=0.8",
 };
 
+/** The r.jina.ai reader address for a source URL. Shared with citation-urls.mjs. */
+export function readerUrl(url) {
+  return `https://r.jina.ai/${encodeURI(url)}`;
+}
+
 /** Crude but dependency-free HTML → text. Only used to decide "is there
  *  enough real text here", and as the body when no reader output exists. */
 export function htmlToText(html) {
@@ -341,7 +346,7 @@ export async function fetchSourceBody(url, { timeoutMs = DEFAULT_TIMEOUT_MS } = 
   for (let attempt = 0; attempt < JINA_RETRIES; attempt++) {
     if (attempt > 0) await sleep(JINA_BACKOFF_MS[attempt - 1]);
     try {
-      const res = await get(`https://r.jina.ai/${encodeURI(url)}`, timeoutMs);
+      const res = await get(readerUrl(url), timeoutMs);
       // Reader output is already Markdown; do not run it through htmlToText.
       const text = res.bytes.toString("utf8").trim();
       if (res.ok && isGroundable(text)) {
