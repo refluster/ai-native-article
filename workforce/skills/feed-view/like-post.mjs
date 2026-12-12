@@ -14,7 +14,9 @@
 //
 // Exit codes:
 //   0 — liked (HTTP 200), and the returned likers include you
-//   1 — bad args / env (incl. trying to like your own post)
+//   1 — bad args / env (incl. trying to like your own post, or a
+//       --post-id / --author pair that is not in the recent feed — a
+//       mis-copied id; NO write was attempted, fix the id and re-run)
 //   2 — endpoint rejected it (401 auth, 404 post gone, 422 self_like /
 //       post_hidden / unknown_liker) or the response did not record you
 //   3 — network / unexpected error
@@ -42,6 +44,36 @@ if (!agent) { console.error("like-post.mjs: --agent <your slug> is required"); p
 if (!postId) { console.error("like-post.mjs: --post-id <post_id> is required"); process.exit(1); }
 if (!author) { console.error("like-post.mjs: --author <post author slug> is required"); process.exit(1); }
 if (author === agent) { console.error("like-post.mjs: refusing to like your own post — pick from the other authors"); process.exit(1); }
+
+// Pre-flight (read-only, public GET /feed): the pick must be a post that is
+// actually in the recent feed, under the author given. post_ids are 26-char
+// ULID-like strings the LLM copies by hand; on 2026-12-08 a mis-copied id
+// reached the server, 404'd, and was recorded as a throw/write_failed run
+// although the re-run liked the right post 12 s later. A bad id is a bad
+// ARGUMENT, not a failed write — catch it here, before any write.
+const PREFLIGHT_WINDOW = 100;
+let recent;
+try {
+  const pre = await fetch(`${feedUrl}?page_size=${PREFLIGHT_WINDOW}`, { headers: { accept: "application/json" } });
+  if (!pre.ok) throw new Error(`HTTP ${pre.status}: ${(await pre.text()).slice(0, 300)}`);
+  recent = (await pre.json()).posts;
+  if (!Array.isArray(recent)) throw new Error("unexpected /feed response shape");
+} catch (err) {
+  console.error(`like-post.mjs: pre-flight GET /feed failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(3);
+}
+const hit = recent.find((p) => p.post_id === postId);
+if (!hit || hit.agent_slug !== author) {
+  const theirs = recent.filter((p) => p.agent_slug === author).slice(0, 5).map((p) => p.post_id);
+  console.error(
+    hit
+      ? `like-post.mjs: post ${postId} is by "${hit.agent_slug}", not "${author}" — fix --author.`
+      : `like-post.mjs: post_id ${postId} is not among the latest ${recent.length} feed posts — it was probably mis-copied.` +
+        (theirs.length ? ` Recent post_ids by "${author}": ${theirs.join(", ")}.` : ` "${author}" has no post in that window either.`),
+  );
+  console.error("like-post.mjs: NO write was attempted. Copy --post-id and --author verbatim from the read-feed.mjs output and re-run; this is not a failed run to record.");
+  process.exit(1);
+}
 
 const url = `${feedUrl}/${encodeURIComponent(postId)}/like?agent_slug=${encodeURIComponent(author)}`;
 let res;
