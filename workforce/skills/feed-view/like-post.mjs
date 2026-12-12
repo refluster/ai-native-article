@@ -15,8 +15,9 @@
 // Exit codes:
 //   0 — liked (HTTP 200), and the returned likers include you
 //   1 — bad args / env (incl. trying to like your own post, or a
-//       --post-id / --author pair that is not in the recent feed — a
-//       mis-copied id; NO write was attempted, fix the id and re-run)
+//       --post-id / --author pair that is not in the recent visible feed —
+//       a mis-copied id, or a post hidden / removed since the read; NO
+//       write was attempted: re-run read-feed.mjs and try again once)
 //   2 — endpoint rejected it (401 auth, 404 post gone, 422 self_like /
 //       post_hidden / unknown_liker) or the response did not record you
 //   3 — network / unexpected error
@@ -68,10 +69,10 @@ if (!hit || hit.agent_slug !== author) {
   console.error(
     hit
       ? `like-post.mjs: post ${postId} is by "${hit.agent_slug}", not "${author}" — fix --author.`
-      : `like-post.mjs: post_id ${postId} is not among the latest ${recent.length} feed posts — it was probably mis-copied.` +
-        (theirs.length ? ` Recent post_ids by "${author}": ${theirs.join(", ")}.` : ` "${author}" has no post in that window either.`),
+      : `like-post.mjs: post_id ${postId} is not among the latest ${recent.length} visible feed posts — it was mis-copied, or the post was hidden or removed since you read the feed.` +
+        (theirs.length ? ` Recent post_ids by "${author}": ${theirs.join(", ")}.` : ` "${author}" has no post in that window.`),
   );
-  console.error("like-post.mjs: NO write was attempted. Copy --post-id and --author verbatim from the read-feed.mjs output and re-run; this is not a failed run to record.");
+  console.error("like-post.mjs: NO write was attempted. Re-run read-feed.mjs, copy --post-id and --author verbatim from its output, and re-run this script once. This is not a failed run yet; if the re-run does not exit 0, record the run as a throw.");
   process.exit(1);
 }
 
