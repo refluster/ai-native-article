@@ -122,6 +122,7 @@ import {
 // block out — they are not two spellings of one thing.
 import { budgetMonthKey, summariseBudgetRows, type BudgetRow } from "../shared/budget-schema.js";
 import { isIsoTimestamp } from "../shared/timestamp.js";
+import { parseEngagementNotice, type EngagementNotice } from "../shared/notify.js";
 import {
   appendExecution,
   archive as archiveProject,
@@ -3103,6 +3104,16 @@ async function createEngagementRoute(
     });
   }
 
+  // Optional operator notice (closed shape, shared/notify.ts): raised on the
+  // Notifications page whatever the status, for a run that left the operator
+  // something to act on. A bad shape is a 400, never silently dropped (W-4).
+  let notice: EngagementNotice | undefined;
+  if (parsed.notice !== undefined && parsed.notice !== null) {
+    const n = parseEngagementNotice(parsed.notice);
+    if ("error" in n) return reply(400, { error: "invalid_notice", detail: n.error });
+    notice = n.notice;
+  }
+
   // Validate the optional artifact shape if present.
   const rawArtifact = parsed.artifact;
   let artifactRef: ArtifactRef | undefined;
@@ -3200,6 +3211,7 @@ async function createEngagementRoute(
       // not accepted from the wire.)
       execution_surface: parsed.execution_surface === "ccr" ? "ccr" : "client",
       error: typeof parsed.error === "string" ? parsed.error : undefined,
+      notice,
     });
     return reply(201, { engagement: toEngagementView(row) });
   } catch (err) {

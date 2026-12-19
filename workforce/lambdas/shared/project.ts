@@ -53,7 +53,13 @@ import {
 } from "./ddb.js";
 import { getSecret } from "./secrets.js";
 import { isIsoTimestamp } from "./timestamp.js";
-import { isFailedRunStatus, notify, runFailureNotification } from "./notify.js";
+import {
+  engagementNoticeNotification,
+  isFailedRunStatus,
+  notify,
+  runFailureNotification,
+  type EngagementNotice,
+} from "./notify.js";
 import type { AgentSlug } from "./agent.js";
 
 const STAGE = process.env.STAGE ?? "dev";
@@ -503,6 +509,10 @@ export interface AppendExecutionInput {
    *  this is `false`. Only for a caller whose operator is already watching
    *  the result synchronously (tools-api). */
   notify_on_failure?: boolean;
+  /** A notice the run raises on the operator's Notifications page, whatever
+   *  its status (shared/notify.ts `engagementNoticeNotification`). Not stored
+   *  on the EXEC row: the notification row is its record. */
+  notice?: EngagementNotice;
 }
 
 /**
@@ -600,6 +610,9 @@ export async function appendExecution(input: AppendExecutionInput): Promise<Exec
   // throws.
   if (isFailedRunStatus(row.status) && input.notify_on_failure !== false) {
     await notify(runFailureNotification(row));
+  }
+  if (input.notice) {
+    await notify(engagementNoticeNotification({ agent_slug: row.agent_slug, skill_name: row.skill_name, notice: input.notice }));
   }
   return row;
 }

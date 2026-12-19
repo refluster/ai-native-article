@@ -426,6 +426,65 @@ export function isFailedRunStatus(status: string): boolean {
   return status === "throw" || status === "failed_artefact_redaction";
 }
 
+/** A notice a run asks to raise on the operator's Notifications page, sent on
+ *  its engagement write (`POST /agents/{slug}/engagements` → `notice`). For a
+ *  run that succeeded or skipped but left the operator something to act on —
+ *  e.g. the L1→L2 picker retiring an unfetchable source with `L2 Skip`.
+ *  Never `error`: a failure is a `throw` engagement, which already notifies. */
+export const ENGAGEMENT_NOTICE_SEVERITIES = ["warning", "info"] as const;
+export type EngagementNoticeSeverity = (typeof ENGAGEMENT_NOTICE_SEVERITIES)[number];
+
+export interface EngagementNotice {
+  severity: EngagementNoticeSeverity;
+  title: string;
+  body: string;
+  /** Client key, scoped server-side to agent × skill. Omitted → one notice
+   *  per agent × skill × title per UTC day. */
+  dedupe_key?: string;
+}
+
+/** Parse the wire `notice`. Returns the notice, or an error string for a 400.
+ *  Closed shape: an unknown severity or an empty title is rejected, never
+ *  dropped (W-4); over-long text is cut to the notification limits. */
+export function parseEngagementNotice(raw: unknown): { notice: EngagementNotice } | { error: string } {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return { error: "notice must be an object" };
+  const n = raw as Record<string, unknown>;
+  if (typeof n.severity !== "string" || !(ENGAGEMENT_NOTICE_SEVERITIES as readonly string[]).includes(n.severity)) {
+    return { error: `notice.severity must be one of ${ENGAGEMENT_NOTICE_SEVERITIES.join("|")}` };
+  }
+  if (typeof n.title !== "string" || n.title.trim() === "") return { error: "notice.title must be a non-empty string" };
+  if (typeof n.body !== "string") return { error: "notice.body must be a string" };
+  if (n.dedupe_key !== undefined && n.dedupe_key !== null && typeof n.dedupe_key !== "string") {
+    return { error: "notice.dedupe_key must be a string" };
+  }
+  return {
+    notice: {
+      severity: n.severity as EngagementNoticeSeverity,
+      title: n.title.trim().slice(0, NOTIFICATION_TITLE_MAX_CHARS),
+      body: n.body.slice(0, NOTIFICATION_BODY_MAX_CHARS),
+      ...(typeof n.dedupe_key === "string" && n.dedupe_key.trim() ? { dedupe_key: n.dedupe_key.trim() } : {}),
+    },
+  };
+}
+
+/** The notification for an engagement's `notice`. */
+export function engagementNoticeNotification(run: {
+  agent_slug: string;
+  skill_name: string;
+  notice: EngagementNotice;
+}): NotifyInput {
+  const key = run.notice.dedupe_key ?? run.notice.title;
+  return {
+    severity: run.notice.severity,
+    source: "run-notice",
+    title: run.notice.title,
+    body: run.notice.body,
+    dedupe_key: `run-notice:${run.agent_slug}:${run.skill_name}:${key}`.slice(0, NOTIFICATION_DEDUPE_KEY_MAX_CHARS),
+    agent_slug: run.agent_slug,
+    link: `/agents/${run.agent_slug}`,
+  };
+}
+
 /** The notification for a failed run (one per project × agent × skill per UTC day). */
 export function runFailureNotification(run: {
   agent_slug: string;
