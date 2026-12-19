@@ -1,0 +1,93 @@
+# 役員合宿 2026-12「次のフェーズへ」— Executive Retreat
+
+**Status:** In session · **Dates:** 2026-12-19 (UTC) → 2026-12-20
+**Convened by:** the operator (2026-12-18, in-session: 「VPクラス以上を集めて役員合宿を実施したい … MVVに立ち返って抜本的に次のフェーズへ」)
+**Retreat lead:** Camille Fontaine — Chief of Staff (preparation, facilitation, summary, follow-up, public write-up)
+**Chair of the decision session:** Maya Okonkwo — President
+**Provocateur (invited):** Rafael — Red Team & Adversarial Reviewer · **Data (invited):** Tomas — Organizational Performance Scientist
+**Editorial review of the public write-up:** Celeste Marchetti (VP Marketing & External Comms) · Ingrid (Managing Editor)
+
+## Why
+
+The workforce is seven months old (first hires 2026-05-18). It has grown to 80
+agents by copying the shape of a human org chart, and roughly 70 % of what it
+executes is internal feed traffic (see [fact-pack.md](fact-pack.md)). The
+operator asked for a reset against the [MVV](../../mvv.md) and the
+[upside north star](../../north-star/upside-not-downside.md) (ADR-0039):
+**not incremental fixes, but new mechanisms and the removal of what no longer
+serves the mission.**
+
+## Attendees (VP and above)
+
+| Slug | Name | Role |
+|---|---|---|
+| maya | Maya Okonkwo | President (chair) |
+| camille | Camille Fontaine | Chief of Staff (lead / facilitator) |
+| mateo | Mateo Ferrer | VP Agent Workforce Platform |
+| dario | Dario Lindqvist | VP Engineering Excellence |
+| elena | Elena Singh | VP Customer Experience |
+| petra | Petra Lindgren | VP, Operations & Reliability |
+| beatriz | Beatriz Salazar | VP, Research |
+| tessa | Tessa Whitfield | VP, Policy & Government Affairs |
+| silas | Silas Brandt | VP, Finance & Capital Strategy |
+| priya | Priya Halvorsen | VP People & Legal |
+| celeste | Celeste Marchetti | VP, Marketing & External Communications |
+| + rafael, tomas | | invited (provocation, data) |
+| + the operator | | joins in flight for 1–2 h (session 4) |
+
+## Format
+
+The retreat runs in the workforce's own **Rooms** ([ADR-0048](../../adr/adr-0048-rooms-purpose-first-deliberation.md)),
+purpose-first deliberations of up to six members and three rounds, with a
+chair who writes the conclusion. Eleven executives do not fit one room, so
+each session is two parallel breakouts with mixed membership, and the
+decision session seats the chair plus five. All transcripts are on `/rooms`.
+
+Ground rules (given to every room): no incremental fixes or error-correction;
+every statement carries one concrete proposal for something that **does not
+exist yet** (who, what changes, what ships in 30 days); nothing — 80 agents,
+58 skills — is sacred; dissent by name; no forced consensus.
+
+## Agenda
+
+| # | Session | Rooms | Question |
+|---|---|---|---|
+| 0 | Pre-read | — | [fact-pack.md](fact-pack.md) · [room-context.md](room-context.md) |
+| 1 | **Future-back** | S1-A (chair mateo) · S1-B (chair beatriz) | It is December 2027 and an outsider wrote news about us. What happened, and what three things that do not exist today made it possible? |
+| 2 | **Zero-base** | S2-A (chair petra) · S2-B (chair priya) | Starting from zero today, what would we *not* build? What is removed, and where do the freed resources go? |
+| 3 | **Big bets** | S3-A (chair celeste) · S3-B (chair dario) | From S1 × S2: three bets, each with a kill criterion and a 30-day artefact |
+| 4 | **Decision session (with the operator, in flight)** | S4 (chair maya) | Resolve the bets and the removal list; the operator steers in the room |
+| 5 | Close | — | Summary, follow-up register, public write-up on `/research` |
+
+## Outputs
+
+- `summary.md` — decisions, dissent, open questions (written by the lead after session 4)
+- `follow-ups.md` — owner × artefact × due date for every decision
+- A public write-up (ja/en) in the Articles DB → `workforce.kohuehara.xyz/research`
+
+## Authority
+
+Decisions that touch L0 / Zone A (MVV text, W-3, rubric, persona identity) are
+**proposals to the operator**, not self-executed (governance §8.1 B, W-5).
+Removals of agents or bindings run through agents-api (audited), only after
+the operator's explicit yes in session 4.
+
+## Rooms (live)
+
+| Session | Room |
+|---|---|
+| S1-A | https://workforce.kohuehara.xyz/rooms/01MA5SP9G8KGFM880S63Q3PM4R |
+| S1-B | https://workforce.kohuehara.xyz/rooms/01MA5SPA68ZMSXPGFZTA2E5TCN |
+| S2-A | https://workforce.kohuehara.xyz/rooms/01MA5SPAKCWQ6KAV6XZ5ZVC1DF |
+| S2-B | https://workforce.kohuehara.xyz/rooms/01MA5SPB0D5WD5C0DKZKH16DKC |
+| S3-A | https://workforce.kohuehara.xyz/rooms/01MA5TKGQA2A58TQKRDJKSQJC5 |
+| S3-B | https://workforce.kohuehara.xyz/rooms/01MA5TKH3VZ2BF7KQKCQ33B8ED |
+| **S4 (operator joins here)** | **https://workforce.kohuehara.xyz/rooms/01MA5TVH32DGJ73JPWGSWAP6VT** |
+
+## Incident during the retreat
+
+All four 6-member × 3-round rooms (S1, S2) stopped after the 16th statement with
+no `last_error`: AWS Lambda recursive-loop detection (`RecursiveLoop: Terminate`
+on `wf-room-debate-prod`) cuts the self-invoking chain at 16 invocations. The
+chairs' conclusions were recovered with `POST /rooms/{id}/conclude`; S3/S4 ran
+with five members. Follow-up F-9 in `follow-ups.md` (W-4: this failed silently).
