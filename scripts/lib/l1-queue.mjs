@@ -21,40 +21,58 @@
 //
 // Ordering is fewest-attempts-first, then oldest-first. A row that was just
 // declined or just failed therefore drops behind every untried row instead of
-// being retried at the head of the queue, and no single row can stall it.
+// being retried at the head of the queue, and no single row can stall it: a
+// newly registered row (0 attempts) is always tried before any row that has
+// already failed, however many failed rows have piled up.
 //
-// Blocking is not forever. A row that reaches maxAttempts cools down and gets
-// one more try per cooldown, up to retryCycles extra tries. Most "dead" rows
-// were dead only for an hour (r.jina.ai's per-domain anonymous-access block),
-// and the old permanent block evicted rows that are fetchable today.
+// A row that reaches maxAttempts is `exhausted`: the picker ticks its
+// `L2 Skip` and tells the operator (2026-12-19, operator decision). There is
+// no automatic retry any more — the weekly cooldown retry (2026-10) kept
+// 20 dead rows in the queue for 11 days in 2026-12 and nobody was told. To
+// retry a row, clear `L2 Skip` and `L2 Attempts` in Notion.
 
-/** @typedef {{attempts: number, lastAttempt: string | null, created: string}} QueueRow */
+/** @typedef {{attempts: number, created: string}} QueueRow */
 
 /**
  * @template {QueueRow} T
  * @param {T[]} rows uncovered, non-skipped L1 rows
- * @param {{now: number, maxAttempts: number, retryCycles: number, cooldownMs: number}} opts
- * @returns {{eligible: T[], cooling: T[], retired: T[]}}
+ * @param {{maxAttempts: number}} opts
+ * @returns {{eligible: T[], exhausted: T[]}}
  */
-export function planQueue(rows, { now, maxAttempts, retryCycles, cooldownMs }) {
+export function planQueue(rows, { maxAttempts }) {
   const eligible = [];
-  const cooling = [];
-  const retired = [];
+  const exhausted = [];
   for (const row of rows) {
-    const attempts = row.attempts ?? 0;
-    if (attempts < maxAttempts) {
-      eligible.push(row);
-    } else if (attempts >= maxAttempts + retryCycles) {
-      retired.push(row);
-    } else {
-      const last = row.lastAttempt ? Date.parse(row.lastAttempt) : NaN;
-      // No timestamp on a blocked row means it predates the column — let it in.
-      if (!Number.isFinite(last) || now - last >= cooldownMs) eligible.push(row);
-      else cooling.push(row);
-    }
+    if ((row.attempts ?? 0) < maxAttempts) eligible.push(row);
+    else exhausted.push(row);
   }
   eligible.sort(
     (a, b) => (a.attempts ?? 0) - (b.attempts ?? 0) || (a.created ?? "").localeCompare(b.created ?? ""),
   );
-  return { eligible, cooling, retired };
+  return { eligible, exhausted };
+}
+
+/**
+ * The operator notice for rows the picker just retired with `L2 Skip`, or
+ * null when there are none. Shape matches the engagement `notice` field
+ * (POST /agents/{slug}/engagements); the runner copies it verbatim.
+ *
+ * @param {Array<{id: string, title: string, url: string, reason: string}>} retired
+ * @param {number} maxAttempts
+ */
+export function retiredNotice(retired, maxAttempts) {
+  if (retired.length === 0) return null;
+  const lines = retired.map((r) => `- ${r.title || "(untitled)"} — ${r.url} — ${r.reason || "?"}`);
+  let body =
+    `${retired.length} L1 source(s) could not be turned into an L2 explanation after ${maxAttempts} attempts, ` +
+    `so the picker ticked "L2 Skip" on them. To retry one, swap in a readable Source URL and clear ` +
+    `"L2 Skip" and "L2 Attempts" in Notion.\n` +
+    lines.join("\n");
+  if (body.length > 2000) body = `${body.slice(0, 1990)}\n…`;
+  return {
+    severity: "warning",
+    title: `L1 source(s) skipped after ${maxAttempts} failed attempts: ${retired.length}`,
+    body,
+    dedupe_key: `l1-skip:${retired.map((r) => r.id.replace(/-/g, "")).sort().join(",")}`.slice(0, 120),
+  };
 }

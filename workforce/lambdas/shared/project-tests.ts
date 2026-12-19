@@ -552,6 +552,15 @@ describe("appendExecution — failed-run notification (#932)", () => {
     const row = await project.appendExecution(run("throw"));
     expect(store.get(key(row.pk, row.sk))).toBeDefined();
   });
+  it("raises an engagement notice whatever the status, and does not store it on the row", async () => {
+    const notice = { severity: "warning" as const, title: "1 L1 source skipped", body: "https://x — HTTP 403" };
+    const row = await project.appendExecution(run("skipped", { notice }));
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(notifySpy.mock.calls[0]![0]).toMatchObject({
+      severity: "warning", source: "run-notice", agent_slug: "rhys", title: "1 L1 source skipped",
+    });
+    expect((store.get(key(row.pk, row.sk)) as Record<string, unknown>).notice).toBeUndefined();
+  });
 });
 
 describe("appendExecution — embedding sidecar (Story 4)", () => {

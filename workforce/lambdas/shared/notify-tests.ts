@@ -329,6 +329,45 @@ describe("runFailureNotification", () => {
   });
 });
 
+describe("engagement notice", () => {
+  it("parses a closed-shape notice and cuts over-long text to the limits", () => {
+    const r = n.parseEngagementNotice({ severity: "warning", title: `  ${"t".repeat(300)} `, body: "b".repeat(3000), dedupe_key: " k " });
+    expect("notice" in r).toBe(true);
+    const notice = (r as { notice: { severity: string; title: string; body: string; dedupe_key?: string } }).notice;
+    expect(notice.severity).toBe("warning");
+    expect(notice.title).toHaveLength(n.NOTIFICATION_TITLE_MAX_CHARS);
+    expect(notice.body).toHaveLength(n.NOTIFICATION_BODY_MAX_CHARS);
+    expect(notice.dedupe_key).toBe("k");
+  });
+
+  it.each([
+    ["not an object", "x"],
+    ["an array", []],
+    ["error severity", { severity: "error", title: "t", body: "b" }],
+    ["unknown severity", { severity: "loud", title: "t", body: "b" }],
+    ["empty title", { severity: "info", title: "  ", body: "b" }],
+    ["missing body", { severity: "info", title: "t" }],
+    ["non-string dedupe_key", { severity: "info", title: "t", body: "b", dedupe_key: 3 }],
+  ])("rejects %s", (_label, raw) => {
+    expect("error" in n.parseEngagementNotice(raw)).toBe(true);
+  });
+
+  it("keys the notification per agent × skill × client key (title when none)", () => {
+    const withKey = n.engagementNoticeNotification({
+      agent_slug: "ingrid", skill_name: "article-level2",
+      notice: { severity: "warning", title: "2 L1 sources skipped", body: "b", dedupe_key: "abc" },
+    });
+    expect(withKey).toMatchObject({
+      severity: "warning", source: "run-notice", agent_slug: "ingrid", link: "/agents/ingrid",
+      dedupe_key: "run-notice:ingrid:article-level2:abc", title: "2 L1 sources skipped",
+    });
+    const noKey = n.engagementNoticeNotification({
+      agent_slug: "ingrid", skill_name: "article-level2", notice: { severity: "info", title: "T", body: "b" },
+    });
+    expect(noKey.dedupe_key).toBe("run-notice:ingrid:article-level2:T");
+  });
+});
+
 describe("read side", () => {
   async function seed(count: number): Promise<void> {
     for (let i = 0; i < count; i++) {

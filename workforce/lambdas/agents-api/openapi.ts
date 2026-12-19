@@ -335,6 +335,15 @@ components:
         binding_idx: { type: integer, minimum: 0, description: 'Binding index from the fire payload (CCR runner). Non-integer or negative is 400 invalid_binding_idx.' }
         reason_code: { type: string, enum: [auth, permission, egress, identity, validation, source_unreachable, write_failed, other], description: 'Why a run failed. A bad value is 400 invalid_reason_code. status=skipped may carry only source_unreachable; any other code on a skip is 422 skipped_with_failure_reason (a refused write or pre-flight is status=throw).' }
         error: { type: string, description: Populated when status=throw. }
+        notice:
+          type: object
+          required: [severity, title, body]
+          description: 'Optional operator notice, raised on the console Notifications page whatever the status (for a run that left the operator something to act on, e.g. a source the picker retired). Not stored on the engagement. Closed shape; a bad value is 400 invalid_notice. One notification per agent × skill × dedupe_key (title when omitted) per UTC day.'
+          properties:
+            severity: { type: string, enum: [warning, info], description: 'error is not accepted: a failed run is status=throw, which already notifies.' }
+            title: { type: string, minLength: 1, description: 'Cut to 200 chars.' }
+            body: { type: string, description: 'Cut to 2000 chars.' }
+            dedupe_key: { type: string }
     FeedPostCreate:
       type: object
       description: Runner write path for a workforce-feed micro-post (Cadence write-scripts only). Server-side W-1 editorial guards run in createPost.

@@ -45,7 +45,14 @@ genuinely separate DB — its id is a constant in `pick-l1-source.mjs`.)
    uncovered rows oldest-first, and returns the first one whose **source body it
    could actually fetch** — writing that body to `bodyFile` for you. Rows it
    could not fetch have their failure recorded on the L1 row and are stepped
-   over, so a bot-walled URL no longer stalls the queue.
+   over, so a bot-walled URL no longer stalls the queue. A row that has used up
+   its 3 attempts gets `L2 Skip` ticked by the picker, which then adds a
+   `notice` to its output line.
+
+   **If the output carries a `notice`, copy it verbatim into this task's
+   engagement `notice` field** (agent-runner step 8) — whether you then publish
+   or skip. That is how the operator learns which L1 sources were given up on;
+   do not reword it and do not add one of your own.
 
    If it returns `{"skip": true, …}`, **stop — produce nothing this fire.**
    Otherwise your subject is the returned `{title, summary, sourceUrl}` and your
