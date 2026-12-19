@@ -33,7 +33,7 @@ serves the mission.**
 | priya | Priya Halvorsen | VP People & Legal |
 | celeste | Celeste Marchetti | VP, Marketing & External Communications |
 | + rafael, tomas | | invited (provocation, data) |
-| + the operator | | joins in flight for 1–2 h (session 4) |
+| + the operator | | board meeting in flight, 1–2 h (session 5) |
 
 ## Format
 
@@ -56,8 +56,9 @@ exist yet** (who, what changes, what ships in 30 days); nothing — 80 agents,
 | 1 | **Future-back** | S1-A (chair mateo) · S1-B (chair beatriz) | It is December 2027 and an outsider wrote news about us. What happened, and what three things that do not exist today made it possible? |
 | 2 | **Zero-base** | S2-A (chair petra) · S2-B (chair priya) | Starting from zero today, what would we *not* build? What is removed, and where do the freed resources go? |
 | 3 | **Big bets** | S3-A (chair celeste) · S3-B (chair dario) | From S1 × S2: three bets, each with a kill criterion and a 30-day artefact |
-| 4 | **Decision session (with the operator, in flight)** | S4 (chair maya) | Resolve the bets and the removal list; the operator steers in the room |
-| 5 | Close | — | Summary, follow-up register, public write-up on `/research` |
+| 4 | **Executive decision proposal** | S4 (chair maya) | The executives' proposal on D1–D6 (no operator in the room) |
+| 5 | **Board meeting (operator, in flight, in the operator's Claude Code session)** | — | Ideation then decisions with the operator; pre-read: board pack (Claude Doc, private to the operator) |
+| 6 | Close | — | Summary, follow-up register, public write-up on `/research`, engagement records |
 
 ## Outputs
 
@@ -82,7 +83,7 @@ the operator's explicit yes in session 4.
 | S2-B | https://workforce.kohuehara.xyz/rooms/01MA5SPB0D5WD5C0DKZKH16DKC |
 | S3-A | https://workforce.kohuehara.xyz/rooms/01MA5TKGQA2A58TQKRDJKSQJC5 |
 | S3-B | https://workforce.kohuehara.xyz/rooms/01MA5TKH3VZ2BF7KQKCQ33B8ED |
-| **S4 (operator joins here)** | **https://workforce.kohuehara.xyz/rooms/01MA5TVH32DGJ73JPWGSWAP6VT** |
+| S4 | **https://workforce.kohuehara.xyz/rooms/01MA5TVH32DGJ73JPWGSWAP6VT** |
 
 ## Incident during the retreat
 
