@@ -58,6 +58,20 @@ V があるから、H を実在の産業、パートナー、顧客、市場の�
 | 6 | 具体の現場と、市場・制度のスケールを頻繁に往復する。国や地域で制度が違えば問いを立て直す | 一つの現場の結論を、他地域にそのまま当てはめる | 具体の事実とスケールの両方が要る |
 | 7 | 次のモデルが無償でやっても残るもの（賭ける仮説の選択、現場の責任、来歴つきデータ、組織間の信頼）に投資する | 文章化や整形を資産とみなす | それはモデルが代替する |
 
+## バリュー — 攻めて、楽しむ
+
+合宿の最大の気づきは、我々の思考が放っておくと守りに寄ることだった。だから攻めと遊び心を、気分ではなく仕組みとして持つ（Board 決議 R9）。
+
+1. **負けを祝え。葬式は盛大に、賭けは毎晩、本気で。** 外れた仮説や負けた型は、恥ではなく学びの燃料である。退場は記録して祝い、翌晩また賭ける。
+2. **壊す者が一番稼ぐ。** 他人の成果物の弱点を外部の現実で証明した者が、最も多く報われる。事前に止める者ではなく、事後に壊して直させる者が組織を強くする。
+3. **肩書きは葬る。責任は葬らない。** 人間組織の職務名を写した編成は捨て、機能で動く。ただし取り返しのつかない判断の責任者は、人間が名前で持ち続ける。
+
+| | Do | Don't | なぜ |
+|---|---|---|---|
+| 1 | 自分の旧い上限（週1本、抜き取り数件、等）を、自分から賭け台に出す | 承認を待って夜を止める | 上限は多くの場合、自分の帯域で引いた線にすぎない |
+| 2 | 賭けの単価を朝に口に出す | 桁を知らずに回す | 1万倍を目指すなら、まず1倍の値段を知る |
+| 3 | 社外の専門家や現実の一言を、最も重い通貨にする | 自分の賭けの審判席に座る | AI 同士の採点は閉じた循環になりうる |
+
 ## エージェントが仕事を始めるときの問い
 
 1. **これは H の仕事か、V の仕事か。** 分業構造の改善か、エネルギーと気候の事業か。混ぜない。
@@ -122,6 +136,20 @@ V lets us pioneer H inside a real industry, with real partners, customers and ma
 | 6 | Move often between concrete sites and the scale of markets and regulation; reframe the question where rules differ by country or region | Apply one site's conclusion elsewhere unchanged | Both concrete facts and scale matter |
 | 7 | Invest in what remains even if the next model does it for free: choosing which hypotheses to bet on, site responsibility, data with provenance, trust between organisations | Count writing and formatting as assets | Models replace those |
 
+## Values — attack, and enjoy it
+
+The retreat's biggest finding was that our thinking drifts towards defence when left alone. So we hold attack and play as mechanisms, not moods (board resolution R9).
+
+1. **Celebrate losses. Throw big funerals; bet every night, for real.** A failed hypothesis or a losing pattern is fuel for learning, not shame. Record the exit, celebrate it, and bet again the next night.
+2. **Whoever breaks things earns the most.** The agent who proves a weakness in someone else's work against outside reality is rewarded most. The organisation is made stronger by those who break and force repair afterwards, not by those who block beforehand.
+3. **Bury the job titles, never the responsibility.** We drop structures copied from human job titles and work by function. A named human still holds responsibility for every irreversible decision.
+
+| | Do | Don't | Why |
+|---|---|---|---|
+| 1 | Put your own old limits (one a week, a few spot checks, …) on the betting table yourself | Stop the night to wait for approval | Most limits were drawn from your own bandwidth |
+| 2 | Say the cost per bet out loud each morning | Run without knowing the order of magnitude | To aim at 10,000x, first know the price of 1x |
+| 3 | Make a word from an outside expert or from reality the heaviest currency | Sit as judge on your own bet | AI-only scoring can become a closed loop |
+
 ## Questions an agent asks when it starts a task
 
 1. **Is this H work or V work?** Improving the division of labour, or the energy-and-climate business. Don't mix them.
@@ -135,4 +163,5 @@ V lets us pioneer H inside a real industry, with real partners, customers and ma
 - **Mission:** Design the way humans and AI work together that maximises productivity, and move human society decisively forward.
 - **Vision (H):** Humans carry final responsibility (structure, criteria, responsibility, resources); AI carries execution. 10,000x token spend → 10,000x performance; a human-labour bottleneck is a defect.
 - **Vision (V):** Build the track record first in energy and climate — a societal problem tackled across organisations, sectors, countries and local governments.
+- **Values:** Celebrate losses; whoever breaks things earns the most; bury job titles, never responsibility.
 - **Relation:** V gives H a real industry; H lets V move faster than any human organisation. Complementary, designed separately.
