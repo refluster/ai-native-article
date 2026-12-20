@@ -85,6 +85,19 @@ the operator's explicit yes in session 4.
 | S3-B | https://workforce.kohuehara.xyz/rooms/01MA5TKH3VZ2BF7KQKCQ33B8ED |
 | S4 | **https://workforce.kohuehara.xyz/rooms/01MA5TVH32DGJ73JPWGSWAP6VT** |
 
+### Board meeting (session 5) — minutes: [board-minutes.md](board-minutes.md)
+
+| Room | Topic / axis | Transcript |
+|---|---|---|
+| R1-A / R1-B | opening roundtable | [board-r1a](transcripts/board-r1a.md) · [board-r1b](transcripts/board-r1b.md) |
+| R2-A / R2-B | Topic 1 (H) | [board-r2a](transcripts/board-r2a-topic1.md) · [board-r2b](transcripts/board-r2b-topic1.md) |
+| R3-A / R3-B | Topic 2 (H) | [board-r3a](transcripts/board-r3a-topic2.md) · [board-r3b](transcripts/board-r3b-topic2.md) |
+| R4-A / R4-B | Topic 1 rerun (H) | not in repo: context holds the operator's private journal digest (F-11) |
+| R5-A / R5-B | Topic 3 (V) | [board-r5a](transcripts/board-r5a-topic3.md) · [board-r5b](transcripts/board-r5b-topic3.md) |
+| R6-A / R6-B | Topic 4 (H) | [board-r6a](transcripts/board-r6a-topic4.md) · [board-r6b](transcripts/board-r6b-topic4.md) |
+| R7-E | Topic 4 implementation (H) | [board-r7e](transcripts/board-r7e-topic4-impl.md) |
+| R6-M / R7-M | MVV drafts 1–2 | not in repo (draft 2 cites private project detail); final text in refluster/ai-native-article#1012 |
+
 ## Incident during the retreat
 
 All four 6-member × 3-round rooms (S1, S2) stopped after the 16th statement with
