@@ -15,10 +15,12 @@ Decisions D1–D6 refer to [decision-brief.md](decision-brief.md) and the S4 con
 | F-8 | Public write-up of the retreat on /research | Camille (+Celeste, Ingrid) | ja/en analysis in Articles DB | after S4 | — |
 | F-9 | Rooms stop after 16 Lambda hops silently (`RecursiveLoop: Terminate`) | Dario / Hana | template fix (`RecursiveLoop: Allow` or a stall sweeper) + ML entry | next week | — |
 | F-10 | Engagement records for every attendee (operator request) | Camille | `log-workforce-engagements` rows | after F-8 | — |
-| F-11 | Rooms GET is unauthenticated: the R4-A/B context (operator journal digest) is publicly readable | Camille → operator | operator decision: delete / redact rooms, or auth on GET /rooms | now | operator yes |
+| F-11 | Rooms GET is unauthenticated: the R4-A/B context (operator journal digest) is publicly readable | Camille → operator | **Decided 2026-12-20: operator chose to leave them public.** Transcripts still not mirrored into the repo | closed | operator decided |
 | F-12 | MVV v2 (board-authored Mission/Vision, H/V Do/Don't) | Maya | [refluster/ai-native-article#1012](https://github.com/refluster/ai-native-article/pull/1012) | operator merge | operator merge |
 | F-13 | After F-12 merges: refresh SKILL.md bodies that cite "eight values / five orienting questions" (feed-post, …) | Celeste | Zone A SKILL.md PR + meta.json bumps | F-12 + 7 d | operator merge |
 | F-14 | Topic 1 hypothesis test: MVV-generated weekly questions → Duet asks outside parties → answers back to Notion; operator picks one credibility question a week; site ⇄ US/JP market round-trips | Camille (+Maya, Beatriz, Tessa, Elena) | first week's question sheet + answer log | next week | — |
 | F-15 | V core: provenance × verified reductions × site responsibility closed loop, US-centred (India excluded) | Maya (+Mateo, Beatriz, Dario, Silas) | 90-day plan per R5-A, US scope | decision + 14 d | operator yes for contracts/spend |
 | F-16 | Topic 4 evaluation implementation (A / B / B+C) — further board discussion | Camille (+Priya, Petra, Silas, Elena, Tessa) | options memo from R7-E | next board slot | operator decision |
 
+| F-17 | R9 第1〜7号（夜の取引所、注意競売、壊し屋賞金、肩書きの葬式、基盤の賭け、エネルギーの決着リスト、3週判定）— design artefacts per resolution | owners per R9 | per [board-minutes.md](board-minutes.md) R9 table | 2026-12-21 → 2027-01-11 | Board approval items listed in minutes before any spend / persona change |
+| F-18 | Fix EN title of the retreat article (Notion MCP dropped the leading H1; restored 2026-12-20, redeploy dispatched) | Camille | live `.en.md` shows English title | next deploy | — |
