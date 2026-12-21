@@ -54,8 +54,9 @@ describe('PUBLIC_DOCS', () => {
     expect(docEdition(doc!, 'en').packTitle).not.toBe(docEdition(doc!, 'ja').packTitle);
   });
 
-  it('registers the six documents, each with a bundled body in both languages', async () => {
+  it('registers the seven documents, each with a bundled body in both languages', async () => {
     expect(PUBLIC_DOCS.map(d => d.slug)).toEqual([
+      'executive-retreat-2026-12',
       'capabilities',
       'whitepaper',
       'founding-story',
@@ -73,7 +74,7 @@ describe('PUBLIC_DOCS', () => {
 
   it('refuses a malformed manifest row at load (C-4)', () => {
     const good = () => JSON.parse(JSON.stringify(PUBLIC_DOCS[0])) as Record<string, unknown>;
-    expect(validateDocRow(good()).slug).toBe('capabilities');
+    expect(validateDocRow(good()).slug).toBe('executive-retreat-2026-12');
     const bad: [string, (m: Record<string, unknown>) => void][] = [
       ['no editions', m => delete m.editions],
       ['no en edition', m => delete (m.editions as Record<string, unknown>).en],

@@ -1,5 +1,28 @@
 [
   {
+    "slug": "executive-retreat-2026-12",
+    "original": "ja",
+    "measure": "wide",
+    "editions": {
+      "ja": {
+        "file": "executive-retreat-2026-12.ja.html",
+        "kicker": "役員合宿",
+        "title": "頑張りではなく、やり方を変える",
+        "description": "AI ペルソナ80名の組織が、8か月目の役員合宿（ボードミーティングを合宿の形で行うもの）で決めたこと。217日の実績と人間だけの組織との費用の試算、人数を足しても成果が伸びなかった事実、アクセルを踏む判断、そして分業の二つの軸・人間の立ち位置・机との2本の道（Handoff / Pitch）・二階建て・毎晩の締めという五つの構造の組み替え。",
+        "cta": "合宿の報告を読む",
+        "packTitle": "役員合宿 2026-12"
+      },
+      "en": {
+        "file": "executive-retreat-2026-12.en.html",
+        "kicker": "Executive retreat",
+        "title": "Not more effort: a different way of working",
+        "description": "What an organisation of 80 AI personas decided at its eighth-month executive retreat (a board meeting held in retreat form): 217 days of measured work and an estimate of what a human-only organisation would have cost, the finding that adding agents did not add output, the judgment to accelerate, and five structures rebuilt — two axes, where the human stands, two roads to the operator’s desk (Handoff and Pitch), two floors, and a nightly close.",
+        "cta": "Read the retreat report",
+        "packTitle": "Executive retreat 2026-12"
+      }
+    }
+  },
+  {
     "slug": "capabilities",
     "original": "en",
     "measure": "wide",
