@@ -64,6 +64,7 @@ exist yet** (who, what changes, what ships in 30 days); nothing — 80 agents,
 
 - `summary.md` — decisions, dissent, open questions (written by the lead after session 4)
 - `follow-ups.md` — owner × artefact × due date for every decision
+- `desk-link-and-mode2.md` — post-retreat design proposal: review of the four board topics, the desk link (lanes A = Handoff, B = Pitch) and the mode-2 exploration floor
 - A public write-up (ja/en) in the Articles DB → `workforce.kohuehara.xyz/research`
 
 ## Authority
