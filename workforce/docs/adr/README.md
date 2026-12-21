@@ -118,6 +118,11 @@ did." (Same spirit as W-4 / C-4 — the record fails loud, not silent.)
 | [0049](adr-0049-identity-preflight-anomaly-only.md) | The ML-040 `GET /user` preflight (#784) is an anomaly detector, not a restored credential scope — its default expected identity equals the substituted one; governance should say the gap out loud until per-project bot identities exist | Proposed | — |
 | [0050](adr-0050-assignment-is-the-canonical-term.md) | "Assignment" is the canonical term for an agent's scheduled work (agent × skill × project × trigger); every human-facing surface uses it, while `bindings[]` stays the wire/storage name until a separate migration ADR | Accepted | — |
 | [0051](adr-0051-operator-notifications.md) | Operator notifications: one shared writer (`shared/notify.ts`) called from `appendExecution` for every failed run and from `/podcast/publish` for the stall verdict; a `NOTIFICATION#` row family with a per-UTC-day dedupe claim; `error` e-mailed through `WfAlarmTopic`; a `/notifications` route family on its own `wf-notifications-api` function | Accepted | — |
+| [0052](adr-0052-nightly-loop.md) | The nightly loop: one close per night is the only trigger for the R10 skills; every slip carries owner, due date, settlement line and falsification test or is not emitted; nothing expires silently | Proposed | — |
+| [0053](adr-0053-bindings-earned-not-declared.md) | Bindings are earned, not declared: `binding-market` proposes and (after acceptance) applies persona × skill wiring; persona identity stays with the board (W-5) | Proposed | — |
+| [0054](adr-0054-bury-titles-keep-responsibility.md) | Bury the job titles, keep the responsibility: `title-funeral` splits function from responsibility; the responsibility slip is the single routing source | Proposed | — |
+| [0055](adr-0055-rules-expire.md) | Rules expire: `gate-compiler` owns the one blank-slip rule and puts never-firing gates on the board; loosening still needs the operator | Proposed | — |
+| [0056](adr-0056-wallets-settle-nightly.md) | Wallets settle at night: `wallet-settle` prices every bet; no settlement line, no next-night compute; W-3 ceiling stays the operator's | Proposed | — |
 
 Keep this table in sync when an ADR is added or its Status flips — it is the
 canonical status view, same convention as [epics/README.md](../epics/README.md).
