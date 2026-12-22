@@ -205,7 +205,9 @@ if (complianceFile) {
 // Each check reports its own front; the citation guard above exits 2 unless it
 // passed, so reaching here means it ran and held. Front 1 is only reported when
 // an LLM verdict exists. Every other front has no check and stays not-examined.
-const frontReports = { 4: citationFrontReport(citationCheck.checked.length) };
+const frontReports = {
+  4: citationFrontReport(citationCheck.checked.length, citationCheck.checked.filter((c) => c.via === "reader").length),
+};
 // Front 1: the script-vs-source comparison when it ran on any source; otherwise
 // (nothing fetchable) fall back to the LLM's self-attested verdict, uncounted.
 const overlapReport = overlapFrontReport(overlapCheck, overlapMinChars);

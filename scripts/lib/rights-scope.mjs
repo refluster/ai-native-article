@@ -35,11 +35,16 @@ export function assembleFrontStates(reports = {}) {
   return states;
 }
 
-/** Front 4 (CMI removal) report from the citation-resolution guard. Presence only. */
-export function citationFrontReport(checkedCount) {
+/** Front 4 (CMI removal) report from the citation-resolution guard. Presence only.
+ *  `readerOnly` counts URLs that resolved only through the r.jina.ai reader
+ *  after the publisher refused direct access (citation-urls.mjs `via:
+ *  "reader"`); the note says so, because how a source was reached bears on
+ *  fronts 6 and 7 and the operator reads this before approving. */
+export function citationFrontReport(checkedCount, readerOnly = 0) {
+  const via = readerOnly > 0 ? `; ${readerOnly} only through the r.jina.ai reader, the publisher refused direct access` : "";
   return {
     state: "machine-partial",
-    note: `presence only (citations non-empty, every URL resolved ${checkedCount}/${checkedCount})`,
+    note: `presence only (citations non-empty, every URL resolved ${checkedCount}/${checkedCount}${via})`,
   };
 }
 

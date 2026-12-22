@@ -28,11 +28,11 @@
 //     groundable? → return it, with the body already on disk
 //     not groundable? → record the failure on the L1 row, try the next row
 //
-// A row that fails MAX_ATTEMPTS times is treated as blocked and drops out of
+// A row that fails MAX_ATTEMPTS times is retired (`L2 Skip`) and drops out of
 // the queue, so a permanently dead URL costs a bounded number of retries
 // instead of blocking every successor forever. Nothing is ever silently
 // dropped: the attempt count, the last error and its timestamp are written
-// back to the L1 row (C-4), and the blocked count is reported on stderr.
+// back to the L1 row (C-4), and every retirement is reported in a `notice`.
 //
 // Hand-outs count too (scripts/lib/l1-queue.mjs has the full rule)
 // ----------------------------------------------------------------
@@ -47,8 +47,13 @@
 // a dead URL. A published row is covered and leaves the queue, so the bump
 // costs a successful fire nothing.
 //
-// Blocked rows are retried once per L2_COOLDOWN_DAYS, up to L2_RETRY_CYCLES
-// extra tries — most "dead" sources were dead for an hour, not forever.
+// A row that reaches MAX_ATTEMPTS (3) is retired: the picker ticks its
+// `L2 Skip` and prints a `notice` naming it, which the runner copies onto the
+// engagement so the operator sees it on the console Notifications page
+// (2026-12-19; the former weekly cooldown retry kept 20 dead rows queued for
+// 11 days unannounced). A failed fetch that reaches the limit is retired at
+// once; a hand-out that reaches it is retired at the NEXT fire, and only if
+// the row is still uncovered — so a hand-out that publishes is never flagged.
 //
 // The CCR session never reads Secrets Manager: NOTION_API_KEY arrives inline
 // from the task's `credentials["notion.integration_token"].apiKey` and is
@@ -65,6 +70,10 @@
 //     "bodyFile", "bodyChars", "fetchedVia" }   ← cover this one; the source
 //                                                 text is at bodyFile
 //   { "skip": true, "reason": "..." }           ← nothing coverable this fire
+//
+// Either line may also carry `"notice": {severity, title, body, dedupe_key}`
+// when this fire retired rows with `L2 Skip`. The runner copies it verbatim
+// onto the engagement (POST /agents/{slug}/engagements → Notifications page).
 //
 // Contract note — the body is handed over on the FILESYSTEM
 // ---------------------------------------------------------
@@ -87,7 +96,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 import { fetchSourceBody } from "../../../scripts/lib/source-fetch.mjs";
-import { planQueue } from "../../../scripts/lib/l1-queue.mjs";
+import { planQueue, retiredNotice } from "../../../scripts/lib/l1-queue.mjs";
 
 const NOTION_VERSION = "2022-06-28";
 const NOTION_API = "https://api.notion.com/v1";
@@ -114,13 +123,10 @@ function intEnv(name, fallback) {
 // How many rows we are willing to try fetching in one fire. Bounds the
 // runtime of a fire when the head of the queue is a run of dead URLs.
 const MAX_CANDIDATES = intEnv("L2_MAX_CANDIDATES", 6);
-// After this many failed fetches a row is considered blocked and leaves the
-// queue. Deliberately > 1: readers throttle, and hosts have bad days.
-const MAX_ATTEMPTS = intEnv("L2_MAX_ATTEMPTS", 5);
-// A blocked row gets one more try per cooldown, at most this many times, then
-// retires for good (until an operator clears `L2 Attempts`).
-const RETRY_CYCLES = intEnv("L2_RETRY_CYCLES", 2);
-const COOLDOWN_MS = intEnv("L2_COOLDOWN_DAYS", 7) * 86_400_000;
+// After this many attempts (failed fetches + hand-outs) a row is retired with
+// `L2 Skip`. Deliberately > 1: readers throttle, and hosts have bad days.
+// Transient reader failures never count (see the walk below).
+const MAX_ATTEMPTS = intEnv("L2_MAX_ATTEMPTS", 3);
 // Hard wall-clock budget for the candidate walk. Worst case per candidate is
 // ~192s (45s direct + 3 reader legs at 45s + 12s backoff); six of those would
 // be ~19 minutes of a CCR session spent to return {skip:true}. The walk stops
@@ -133,6 +139,7 @@ const WALK_BUDGET_MS = intEnv("L2_WALK_BUDGET_MS", 300_000);
 const P_ATTEMPTS = "L2 Attempts";
 const P_LAST_ERROR = "L2 Last Error";
 const P_LAST_ATTEMPT = "L2 Last Attempt";
+const P_SKIP = "L2 Skip";
 
 const apiKey = process.env.NOTION_API_KEY;
 
@@ -187,7 +194,9 @@ function coveredUrls(unifiedPages) {
 }
 
 const attemptsOf = (page) => page.properties?.[P_ATTEMPTS]?.number ?? 0;
-const lastAttemptOf = (page) => page.properties?.[P_LAST_ATTEMPT]?.date?.start ?? null;
+const sourceUrlOf = (page) => page.properties?.["Source URL"]?.url ?? "";
+const titleOf = (page) => page.properties?.Title?.title?.[0]?.plain_text ?? "";
+const lastErrorOf = (page) => page.properties?.[P_LAST_ERROR]?.rich_text?.[0]?.plain_text ?? "";
 
 /** Add the operational columns to the L1 DB if they are missing. Called once,
  *  lazily, the first time we need to record a failure — so a fresh database
@@ -202,6 +211,7 @@ async function ensureAttemptSchema() {
   if (!db.properties?.[P_ATTEMPTS]) missing[P_ATTEMPTS] = { number: {} };
   if (!db.properties?.[P_LAST_ERROR]) missing[P_LAST_ERROR] = { rich_text: {} };
   if (!db.properties?.[P_LAST_ATTEMPT]) missing[P_LAST_ATTEMPT] = { date: {} };
+  if (!db.properties?.[P_SKIP]) missing[P_SKIP] = { checkbox: {} };
   if (Object.keys(missing).length > 0) {
     const patch = await fetch(`${NOTION_API}/databases/${L1_DB_ID}`, {
       method: "PATCH",
@@ -224,6 +234,39 @@ async function ensureAttemptSchema() {
 // surfaced in the machine-readable {skip:true} reason.
 let bookkeepingBroken = null;
 
+/** Rows this fire ticked `L2 Skip` on — reported in the output's `notice`. */
+const retired = [];
+
+/** Tick `L2 Skip` on a row that already reached MAX_ATTEMPTS (a hand-out that
+ *  did not publish, or a row left over from the old 5-attempt rule). */
+async function retireRow(page) {
+  try {
+    await ensureAttemptSchema();
+    const res = await fetch(`${NOTION_API}/pages/${page.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ properties: { [P_SKIP]: { checkbox: true } } }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      bookkeepingBroken = `L2 Skip on ${page.id} → HTTP ${res.status}: ${body.slice(0, 200)}`;
+      console.error(`pick-l1-source.mjs: could not tick ${P_SKIP}: ${bookkeepingBroken}`);
+      return;
+    }
+    retired.push({ id: page.id, title: titleOf(page), url: sourceUrlOf(page), reason: lastErrorOf(page) });
+    console.error(`pick-l1-source.mjs: ${P_SKIP} ticked after ${attemptsOf(page)} attempts — ${sourceUrlOf(page)}`);
+  } catch (err) {
+    bookkeepingBroken = err instanceof Error ? err.message : String(err);
+    console.error(`pick-l1-source.mjs: could not tick ${P_SKIP} on ${page.id}: ${bookkeepingBroken}`);
+  }
+}
+
+/** Print the one stdout line, with the retirement notice when there is one. */
+function emit(payload) {
+  const notice = retiredNotice(retired, MAX_ATTEMPTS);
+  console.log(JSON.stringify(notice ? { ...payload, notice } : payload));
+}
+
 /** Record an attempt (a failed fetch, or a hand-out) on the L1 row.
  *  Best-effort: a bookkeeping failure must not abort the fire, but it is
  *  always reported on stderr and in the outcome payload. */
@@ -231,6 +274,10 @@ async function recordAttempt(page, reason, { handout = false } = {}) {
   try {
     await ensureAttemptSchema();
     const next = attemptsOf(page) + 1;
+    // A failed fetch that reaches the limit retires the row now. A hand-out
+    // does not: the fire may still publish it (then it is covered, not dead);
+    // if it does not, the next fire's sweep retires it.
+    const retire = !handout && next >= MAX_ATTEMPTS;
     const res = await fetch(`${NOTION_API}/pages/${page.id}`, {
       method: "PATCH",
       headers,
@@ -239,6 +286,7 @@ async function recordAttempt(page, reason, { handout = false } = {}) {
           [P_ATTEMPTS]: { number: next },
           [P_LAST_ERROR]: { rich_text: [{ text: { content: reason.slice(0, 1900) } }] },
           [P_LAST_ATTEMPT]: { date: { start: new Date().toISOString() } },
+          ...(retire ? { [P_SKIP]: { checkbox: true } } : {}),
         },
       }),
     });
@@ -251,9 +299,10 @@ async function recordAttempt(page, reason, { handout = false } = {}) {
     }
     console.error(
       `pick-l1-source.mjs: attempt ${next}/${MAX_ATTEMPTS} ${handout ? "handed out" : "failed"} for ` +
-        `${page.properties?.["Source URL"]?.url} — ${reason}` +
-        (next >= MAX_ATTEMPTS ? " [blocked if still uncovered at the next fire; retried after cooldown]" : ""),
+        `${sourceUrlOf(page)} — ${reason}` +
+        (retire ? ` [L2 Skip ticked]` : next >= MAX_ATTEMPTS ? " [L2 Skip at the next fire if still uncovered]" : ""),
     );
+    if (retire) retired.push({ id: page.id, title: titleOf(page), url: sourceUrlOf(page), reason });
   } catch (err) {
     bookkeepingBroken = err instanceof Error ? err.message : String(err);
     console.error(
@@ -271,46 +320,26 @@ try {
       const u = p.properties?.["Source URL"]?.url;
       if (!u || covered.has(u.trim())) return false;
       if (/^https?:\/\/(www\.)?example\.com(\/|$)/i.test(u)) return false; // test fixtures
-      if (p.properties?.["L2 Skip"]?.checkbox === true) return false; // operator skip
+      if (p.properties?.[P_SKIP]?.checkbox === true) return false; // operator or picker skip
       return true;
     }); // ordered by planQueue: fewest attempts, then oldest
 
   const plan = planQueue(
-    uncovered.map((page) => ({
-      page,
-      attempts: attemptsOf(page),
-      lastAttempt: lastAttemptOf(page),
-      created: page.created_time ?? "",
-    })),
-    { now: Date.now(), maxAttempts: MAX_ATTEMPTS, retryCycles: RETRY_CYCLES, cooldownMs: COOLDOWN_MS },
+    uncovered.map((page) => ({ page, attempts: attemptsOf(page), created: page.created_time ?? "" })),
+    { maxAttempts: MAX_ATTEMPTS },
   );
   const pending = plan.eligible.map((r) => r.page);
-  const blocked = [...plan.cooling, ...plan.retired].map((r) => r.page);
 
-  if (blocked.length > 0) {
-    console.error(
-      `pick-l1-source.mjs: ${blocked.length} row(s) blocked after ${MAX_ATTEMPTS} attempts ` +
-        `(${plan.cooling.length} cooling down, retried every ${COOLDOWN_MS / 86_400_000}d; ` +
-        `${plan.retired.length} retired after ${RETRY_CYCLES} retries). ` +
-        `Clear "${P_ATTEMPTS}" in Notion to retry now, or tick "L2 Skip" to retire:`,
-    );
-    for (const p of blocked) {
-      console.error(
-        `    ${p.properties?.["Source URL"]?.url} — ${p.properties?.[P_LAST_ERROR]?.rich_text?.[0]?.plain_text ?? "?"}`,
-      );
-    }
-  }
+  // Sweep: anything already at the limit and still uncovered is retired now.
+  for (const r of plan.exhausted) await retireRow(r.page);
 
   if (pending.length === 0) {
-    console.log(
-      JSON.stringify({
-        skip: true,
-        reason:
-          blocked.length > 0
-            ? `no coverable L1 sources (${blocked.length} blocked after ${MAX_ATTEMPTS} attempts)`
-            : "no uncovered L1 sources",
-      }),
-    );
+    emit({
+      skip: true,
+      reason:
+        "no uncovered L1 sources" +
+        (retired.length > 0 ? ` (${retired.length} retired with ${P_SKIP} after ${MAX_ATTEMPTS} attempts this fire)` : ""),
+    });
     process.exit(0);
   }
 
@@ -321,7 +350,7 @@ try {
   for (const page of willTry) {
     if (Date.now() > deadline) break;
     untried--;
-    const sourceUrl = page.properties?.["Source URL"]?.url ?? "";
+    const sourceUrl = sourceUrlOf(page);
     const result = await fetchSourceBody(sourceUrl);
 
     if (!result.ok) {
@@ -352,18 +381,16 @@ try {
       { handout: true },
     );
 
-    console.log(
-      JSON.stringify({
-        l1PageId: page.id,
-        title: page.properties?.Title?.title?.[0]?.plain_text ?? "",
-        summary: page.properties?.["Contents Summary"]?.rich_text?.[0]?.plain_text ?? "",
-        sourceUrl,
-        category: page.properties?.Category?.rich_text?.[0]?.plain_text ?? "",
-        bodyFile,
-        bodyChars: result.chars,
-        fetchedVia: result.via,
-      }),
-    );
+    emit({
+      l1PageId: page.id,
+      title: titleOf(page),
+      summary: page.properties?.["Contents Summary"]?.rich_text?.[0]?.plain_text ?? "",
+      sourceUrl,
+      category: page.properties?.Category?.rich_text?.[0]?.plain_text ?? "",
+      bodyFile,
+      bodyChars: result.chars,
+      fetchedVia: result.via,
+    });
     process.exit(0);
   }
 
@@ -379,16 +406,14 @@ try {
       `pick-l1-source.mjs: walk budget (${WALK_BUDGET_MS}ms) exhausted with ${untried} candidate(s) untried`,
     );
   }
-  console.log(
-    JSON.stringify({
-      skip: true,
-      reason:
-        `no groundable source among the ${tried.length} oldest uncovered row(s); ` +
-        `${pending.length} pending, ${blocked.length} blocked` +
-        (untried > 0 ? `, ${untried} untried (walk budget exhausted)` : "") +
-        (bookkeepingBroken ? `; ATTEMPTS NOT PERSISTED (${bookkeepingBroken}) — queue will re-stall` : ""),
-    }),
-  );
+  emit({
+    skip: true,
+    reason:
+      `no groundable source among the ${tried.length} oldest uncovered row(s); ` +
+      `${pending.length} pending, ${retired.length} retired with ${P_SKIP} this fire` +
+      (untried > 0 ? `, ${untried} untried (walk budget exhausted)` : "") +
+      (bookkeepingBroken ? `; ATTEMPTS NOT PERSISTED (${bookkeepingBroken}) — queue will re-stall` : ""),
+  });
   process.exit(0);
 } catch (err) {
   console.error(`pick-l1-source.mjs: ${err instanceof Error ? err.message : String(err)}`);

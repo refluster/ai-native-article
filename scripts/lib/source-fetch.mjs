@@ -74,11 +74,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36";
-const REQUEST_HEADERS = {
+/** Browser-like request headers. Shared with citation-urls.mjs so the citation
+ *  guard reaches a source the same way the body fetch does (ML-041 (c)). */
+export const REQUEST_HEADERS = {
   "user-agent": UA,
   accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/pdf;q=0.8,*/*;q=0.7",
   "accept-language": "en-US,en;q=0.9,ja;q=0.8",
 };
+
+/** The r.jina.ai reader address for a source URL. Shared with citation-urls.mjs. */
+export function readerUrl(url) {
+  return `https://r.jina.ai/${encodeURI(url)}`;
+}
 
 /** Crude but dependency-free HTML → text. Only used to decide "is there
  *  enough real text here", and as the body when no reader output exists. */
@@ -339,7 +346,7 @@ export async function fetchSourceBody(url, { timeoutMs = DEFAULT_TIMEOUT_MS } = 
   for (let attempt = 0; attempt < JINA_RETRIES; attempt++) {
     if (attempt > 0) await sleep(JINA_BACKOFF_MS[attempt - 1]);
     try {
-      const res = await get(`https://r.jina.ai/${encodeURI(url)}`, timeoutMs);
+      const res = await get(readerUrl(url), timeoutMs);
       // Reader output is already Markdown; do not run it through htmlToText.
       const text = res.bytes.toString("utf8").trim();
       if (res.ok && isGroundable(text)) {

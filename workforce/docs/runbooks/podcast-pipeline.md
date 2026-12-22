@@ -297,6 +297,87 @@ Applied 2026-09-27 (88/88).
 
 ---
 
+## 6a. When the pipeline run is red with "Podcast queue stalled"
+
+`publish.mjs` exits 4 when the `stall` verdict returned by `/podcast/publish`
+is `stalled`: an analysis article has had no podcast for `PODCAST_STALL_DAYS`
+(the `wf-podcast` Lambda's env var, default 4) or more, no row is
+`script-ready`, `approved` or `audio-ready`, the run published nothing, **and**
+no episode was published in the last `PODCAST_STALL_DAYS` days either
+(`days_since_last_publish`: the age of the newest pubDate in the feed the route
+has just rebuilt). The last condition is what keeps the run after a healthy
+publish green: that run finds nothing in flight and publishes nothing, but an
+episode shipped hours earlier. When the last publish date is unknown (no dated
+episode in the feed), it counts as not recent and the check still fails loud;
+the verdict message and summary print `days-since-last-publish=Nd` or
+`unknown`. The rule lives only in `workforce/lambdas/wf-podcast/stall.ts`; the same
+verdict also raises an `error` operator notification (console + e-mail, once
+per UTC day; `shared/notify.ts`). The publish step itself succeeded; the red is
+about the stage before it (ML-041).
+
+1. Read the latest `podcast-script` runs for Rhys (console → agent → runs). The
+   picker's stderr names each article it stepped past and the URL that did not
+   resolve.
+2. If every remaining article is stepped past, replace the unreachable
+   SourceURLs in Notion with ones the citation guard can reach. The picker
+   probes again on the next fire.
+3. If the cadence did not fire at all, check the binding and the
+   `wf-orchestrator-tick` rule.
+
+A run that prints `N script(s) wait for approval` is not a stall: approve them
+in Notion (`script-ready` → `approved`).
+
+### Articles passed over ("Podcast articles passed over: sources need review")
+
+The citation check (`scripts/lib/citation-urls.mjs`, shared by the picker and
+`publish-notion.mjs`) reaches a source the way the body fetch does:
+browser-like headers, `HEAD` then `GET`, and the `r.jina.ai` reader when the
+publisher answers 401/403/429 or gives no HTTP answer. A bot-walled publisher
+(TechCrunch, AP, Gartner, Axios) therefore passes when the reader can read the
+page. A 404/410 still fails, and so does a reader answer that relays an origin
+error. Changed 2026-12-07 at the operator's decision (ML-041 (c)).
+
+All legs for one URL share ONE deadline (the caller's per-URL timeout, body
+reads included). A throttled reader is retried once if the deadline allows;
+the reader's anonymous-access block is named, not retried. A failed URL keeps
+the publisher's numeric status and adds why the reader did not help, e.g.
+`https://… (403; reader anon-blocked)`. The front-4 note in the compliance
+verdict counts the URLs that passed only through the reader.
+
+What still fails is stepped past, and `/podcast/publish` reports it as
+`steppedPast`: every uncovered article older than the newest one in flight
+(`script-ready`, `approved` or `audio-ready`). The picker is oldest first, so
+those were passed over when the newer one was handed out. A non-empty list
+raises one `warning` notification per UTC day (console only, not e-mailed);
+the run stays green. Nothing is stored, so the list is visible only while
+something newer is in flight, and "days old" is the article's age, an upper
+bound on how long it has waited.
+
+The list is an inference, so it also holds two kinds of article whose sources
+are fine: one that became eligible after the newer one was handed out
+(SourceURLs added, Status flipped to `ready`), and one that passes now and is
+waiting its turn (one is handed out per fire). Right after #942 deploys, the
+previously bot-walled articles drain this way for some days. Check the
+picker's stderr before touching a URL: an article it no longer names as
+stepped past needs nothing.
+
+1. Open the article in Notion and check its `SourceURLs`; the picker's stderr
+   in the latest `podcast-script` run names the URL and the status it got.
+2. Replace the unreachable URL with a reachable copy of the same source (the
+   publisher's own syndicated copy, an archive the publisher allows, or the
+   primary document it reports on). The picker probes again on the next fire.
+3. If the source is truly gone and nothing replaces it, the article cannot be
+   podcast in line with ADR-0016; leave it and say so in the feed. There is no
+   terminal podcastStatus for this yet, so the article stays in the daily
+   warning while anything newer is in flight (follow-up on #942).
+
+A run red with exit 3 and "the publish response carries no stall verdict"
+means the deployed `wf-podcast` predates the verdict (the window between a
+merge and the data-plane deploy). The publish succeeded; re-run the pipeline
+once `deploy-workforce-data-plane.yml` is green. A data-plane rollback to a
+`wf-podcast` without the verdict has the same effect: `publish.mjs` stays red
+(exit 3) on every run until the verdict-carrying version is redeployed.
+
 ## 7. Verify
 
 - `node workforce/scripts/validate-skills.mjs` green (podcast-* skills C1–C3).

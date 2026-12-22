@@ -117,3 +117,11 @@ test("the trailer lists all seven fronts", () => {
   assert.equal(lines.length, 7);
   assert.match(lines[1], /NOT examined/);
 });
+
+test("front 4 note says how many URLs resolved only through the reader (#942)", () => {
+  assert.equal(
+    citationFrontReport(3).note,
+    "presence only (citations non-empty, every URL resolved 3/3)",
+  );
+  assert.match(citationFrontReport(3, 1).note, /resolved 3\/3; 1 only through the r\.jina\.ai reader/);
+});

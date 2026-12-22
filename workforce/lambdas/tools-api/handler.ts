@@ -194,6 +194,9 @@ async function runTool(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyRe
       status: "throw",
       used_credential_types: [...tool.requires],
       error: message.slice(0, 1000),
+      // A tool run is synchronous: the operator is looking at this failure
+      // in the console response right now, so no notification / e-mail.
+      notify_on_failure: false,
     }).catch((ledgerErr) => {
       console.error(
         JSON.stringify({

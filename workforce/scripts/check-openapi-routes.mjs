@@ -34,6 +34,7 @@ const HANDLERS = [
   join(ROOT, "workforce", "lambdas", "agents-api", "handler.ts"),
   join(ROOT, "workforce", "lambdas", "rooms-api", "handler.ts"),
   join(ROOT, "workforce", "lambdas", "feed-likes-api", "handler.ts"),
+  join(ROOT, "workforce", "lambdas", "notifications-api", "handler.ts"),
 ];
 const OPENAPI = join(ROOT, "workforce", "lambdas", "agents-api", "openapi.ts");
 

@@ -266,6 +266,7 @@ vi.mock("../shared/project.js", () => ({
     reason_code?: string;
     repeat_count?: number;
     execution_surface?: "lambda" | "client";
+    notice?: unknown;
   }) => {
     const row = {
       pk: `PROJECT#${input.project_id}`,
@@ -287,6 +288,7 @@ vi.mock("../shared/project.js", () => ({
       gsi1pk: `AGENT#${input.agent_slug}`,
       gsi1sk: input.started_at,
     };
+    lastAppendNotice = input.notice;
     rows.set(key(row.pk, row.sk), row as AnyRow);
     return row;
   },
@@ -297,6 +299,8 @@ vi.mock("../shared/project.js", () => ({
 // `.clear()` calls in the engagement tests are harmless no-ops kept to avoid
 // churning ~16 call sites; the POST path now succeeds regardless of membership.
 const membershipSet = new Set<string>();
+// The `notice` the engagement route last handed to appendExecution.
+let lastAppendNotice: unknown;
 
 // Issue #158 PR-β A1: credentials LIST enumerates from CREDENTIAL_TYPES.
 // Mock the registry so tests don't depend on the canonical set's
@@ -1679,6 +1683,26 @@ describe("POST /agents/{slug}/engagements (Engagements API — createEngagement)
     const exec = [...rows.values()].find((r) => String(r.sk).startsWith("EXEC#")) as unknown as { started_at: string; ended_at: string };
     expect(exec.started_at).toBe("2026-05-30T10:00:00.000Z");
     expect(exec.ended_at).toBe("2026-05-30T10:02:30.000Z");
+  });
+
+  it("passes a valid notice through to appendExecution", async () => {
+    lastAppendNotice = undefined;
+    const notice = { severity: "warning", title: "2 L1 sources skipped", body: "a — 403", dedupe_key: "k1" };
+    const res = await handler(
+      postEvt("ingrid", { authorization: `Bearer ${TOKEN}` }, validBody({ status: "skipped", notice })),
+    );
+    expect(statusOf(res)).toBe(201);
+    expect(lastAppendNotice).toEqual(notice);
+  });
+
+  it("400s on a malformed notice and writes nothing", async () => {
+    rows.clear();
+    const res = await handler(
+      postEvt("ingrid", { authorization: `Bearer ${TOKEN}` }, validBody({ notice: { severity: "error", title: "t", body: "b" } })),
+    );
+    expect(statusOf(res)).toBe(400);
+    expect((bodyOf(res) as { error: string }).error).toBe("invalid_notice");
+    expect([...rows.keys()].some((k) => k.includes("EXEC#"))).toBe(false);
   });
 
   it("400s on invalid status", async () => {
