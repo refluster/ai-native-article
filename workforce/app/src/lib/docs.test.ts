@@ -54,8 +54,9 @@ describe('PUBLIC_DOCS', () => {
     expect(docEdition(doc!, 'en').packTitle).not.toBe(docEdition(doc!, 'ja').packTitle);
   });
 
-  it('registers the six documents, each with a bundled body in both languages', async () => {
+  it('registers the seven documents, each with a bundled body in both languages', async () => {
     expect(PUBLIC_DOCS.map(d => d.slug)).toEqual([
+      'executive-retreat-2026-12',
       'capabilities',
       'whitepaper',
       'founding-story',
@@ -71,9 +72,38 @@ describe('PUBLIC_DOCS', () => {
     await expect(loadDocBody('roadmap', 'en')).rejects.toThrow(/unknown document/);
   });
 
+  // Owen A2 (PR 1022): the retreat's figures are claim-bearing and appear in two
+  // languages, the manifest and the SVG alt text. The two spans are different
+  // quantities, both checked against the live roster on 2026-12-21: 217 days is
+  // the period (18 May to 21 Dec); 211 days is the hiring span (18 May to the
+  // 80th start on 15 Dec, 18 hiring dates).
+  it('executive-retreat: ja and en stat tiles carry the same numbers; 217 (period) and 211 (hiring span) stay distinct', () => {
+    const tiles = (html: string) =>
+      [...html.matchAll(/<div class="stat"><b>([^<]+)<\/b><span>([^<]+)<\/span>/g)].map(m => ({
+        // Compare numbers only: units ("h" / "時間") and date wording differ by
+        // language, the figures and their multiset may not.
+        nums: [...(m[1] + ' ' + m[2]).replace(/\d+月(\d+)日/g, '$1').replace('1日以内', '一日以内').matchAll(/\d[\d,.]*/g)]
+          .map(x => x[0])
+          .map(x => x.replace(/[.,]$/, ''))
+          .sort(),
+      }));
+    const ja = tiles(docBody('executive-retreat-2026-12', 'ja'));
+    const en = tiles(docBody('executive-retreat-2026-12', 'en'));
+    expect(ja.length).toBeGreaterThan(0);
+    expect(ja).toEqual(en);
+    const row = findDoc('executive-retreat-2026-12')!;
+    for (const lang of DOC_LANGUAGES) {
+      const html = docBody('executive-retreat-2026-12', lang);
+      expect(row.editions[lang].description, `${lang} manifest period`).toContain('217');
+      expect(html, `${lang} body period`).toContain('217');
+      expect(row.editions[lang].description, `${lang} manifest must not claim the hiring span as the period`).not.toContain('211');
+      expect(html, `${lang} body hiring span`).toContain('211');
+    }
+  });
+
   it('refuses a malformed manifest row at load (C-4)', () => {
     const good = () => JSON.parse(JSON.stringify(PUBLIC_DOCS[0])) as Record<string, unknown>;
-    expect(validateDocRow(good()).slug).toBe('capabilities');
+    expect(validateDocRow(good()).slug).toBe('executive-retreat-2026-12');
     const bad: [string, (m: Record<string, unknown>) => void][] = [
       ['no editions', m => delete m.editions],
       ['no en edition', m => delete (m.editions as Record<string, unknown>).en],

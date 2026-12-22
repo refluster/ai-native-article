@@ -137,7 +137,7 @@ describe('Doc', () => {
     expect(within(nav).getByRole('link', { name: 'Docs' })).toHaveAttribute('href', '/docs?lang=en');
     const more = screen.getByRole('region', { name: 'Continue reading' });
     for (const link of within(more).getAllByRole('link')) {
-      expect(link.getAttribute('href')).toMatch(/^\/docs(\/[a-z-]+)?\?lang=en$/);
+      expect(link.getAttribute('href')).toMatch(/^\/docs(\/[a-z0-9-]+)?\?lang=en$/);
     }
     const inBody = container.querySelector('article a[href="/docs/whitepaper"]') as HTMLAnchorElement;
     fireEvent.click(inBody);
@@ -158,7 +158,7 @@ describe('Doc', () => {
     expect(more).toHaveTextContent('創業ストーリー');
     expect(more).toHaveTextContent('人間ひとり、AI 58体');
     const cards = (region: HTMLElement) => within(region).getAllByRole('link').filter(a => /^\/docs\//.test(a.getAttribute('href') ?? ''));
-    expect(cards(more)).toHaveLength(5);
+    expect(cards(more)).toHaveLength(6);
     for (const link of cards(more)) expect(link.getAttribute('lang')).toBe('ja');
     cleanup();
     mount('/docs/manifesto?lang=en');
