@@ -24,3 +24,4 @@ Decisions D1–D6 refer to [decision-brief.md](decision-brief.md) and the S4 con
 
 | F-17 | R9 第1〜7号（夜の取引所、注意競売、壊し屋賞金、肩書きの葬式、基盤の賭け、エネルギーの決着リスト、3週判定）— design artefacts per resolution | owners per R9 | per [board-minutes.md](board-minutes.md) R9 table | 2026-12-21 → 2027-01-11 | Board approval items listed in minutes before any spend / persona change |
 | F-18 | Fix EN title of the retreat article (Notion MCP dropped the leading H1; restored 2026-12-20, redeploy dispatched) | Camille | live `.en.md` shows English title | next deploy | — |
+| F-19 | R10 structural reform package (nightly loop: 6 skills, 5 ADRs, authority rows) — see [structural-reform.md](structural-reform.md) | Camille (+Mateo, Petra, Priya, Dario, Silas) | ADR PR + skill-scaffold PR | 2026-12-21 → week 4 | Board merges ADRs / SKILL.md (Zone A) |

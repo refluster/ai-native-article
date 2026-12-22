@@ -96,6 +96,8 @@ the operator's explicit yes in session 4.
 | R5-A / R5-B | Topic 3 (V) | [board-r5a](transcripts/board-r5a-topic3.md) · [board-r5b](transcripts/board-r5b-topic3.md) |
 | R6-A / R6-B | Topic 4 (H) | [board-r6a](transcripts/board-r6a-topic4.md) · [board-r6b](transcripts/board-r6b-topic4.md) |
 | R7-E | Topic 4 implementation (H) | [board-r7e](transcripts/board-r7e-topic4-impl.md) |
+| R8-A / R8-B / R9 | conservatism-breaking, reinvention, resolution (H) | [r8a](transcripts/board-r8a-conservatism.md) · [r8b](transcripts/board-r8b-reinvent-work.md) · [r9](transcripts/board-r9-resolution.md) |
+| R10 | structural reform package (H) | [r10](transcripts/board-r10-structure.md) · [structural-reform.md](structural-reform.md) |
 | R6-M / R7-M | MVV drafts 1–2 | not in repo (draft 2 cites private project detail); final text in refluster/ai-native-article#1012 |
 
 ## Incident during the retreat
