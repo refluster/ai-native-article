@@ -64,6 +64,8 @@ exist yet** (who, what changes, what ships in 30 days); nothing — 80 agents,
 
 - `summary.md` — decisions, dissent, open questions (written by the lead after session 4)
 - `follow-ups.md` — owner × artefact × due date for every decision
+- `desk-link-and-mode2.md` — post-retreat design proposal: review of the four board topics, the desk link (lanes A = Handoff, B = Pitch) and the mode-2 exploration floor
+- `daily-ops-start-now.md` — start-now playbook: how daily work changes before the designed parts ship (three operator directives, one-line bets in feed posts, a hand-carried Handoff / Pitch close once a day), with per-seat changes, a first-week plan and baselines
 - A public write-up (ja/en) in the Articles DB → `workforce.kohuehara.xyz/research`
 
 ## Authority
