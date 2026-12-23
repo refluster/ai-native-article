@@ -611,7 +611,7 @@ export default function OrgChart() {
           <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-3">
             <div className="min-w-0">
               <h1 className="font-headline text-2xl sm:text-3xl md:text-4xl font-black tracking-tighter leading-[1.05] text-wf-on-surface">
-                The whole org, one screen.
+                Cognitive Guild
               </h1>
               {model && (
                 <div
