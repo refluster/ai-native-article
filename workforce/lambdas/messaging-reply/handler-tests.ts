@@ -56,7 +56,13 @@ vi.mock("../shared/recall-prompt.js", () => ({
 }));
 const readIndex = vi.fn();
 const readChunk = vi.fn();
+const readChunksSince = vi.fn();
+const listExecutions = vi.fn();
+vi.mock("../shared/project.js", () => ({
+  listExecutions: (...args: unknown[]) => listExecutions(...args),
+}));
 vi.mock("../shared/memory.js", () => ({
+  readChunksSince: (...args: unknown[]) => readChunksSince(...args),
   readIndex: (...args: unknown[]) => readIndex(...args),
   readChunk: (...args: unknown[]) => readChunk(...args),
 }));
@@ -113,6 +119,10 @@ beforeEach(() => {
   readIndex.mockReset();
   readIndex.mockResolvedValue(undefined);
   readChunk.mockReset();
+  readChunksSince.mockReset();
+  readChunksSince.mockResolvedValue([]);
+  listExecutions.mockReset();
+  listExecutions.mockResolvedValue([]);
   getItem.mockReset();
   getItem.mockResolvedValue(MAYA_META);
 });
@@ -139,7 +149,7 @@ describe("happy path", () => {
       finish_reason: "end_turn",
       tokens_in: 120,
       tokens_out: 18,
-      skill_version: "0.5.0",
+      skill_version: "0.6.0",
     });
     // The persona system prompt is fed into the LLM system prompt.
     expect(complete.mock.calls[0]![0].system).toContain("You are Maya");
@@ -186,7 +196,7 @@ describe("recall packet grounding (0.2.0)", () => {
     buildRecallBlock.mockResolvedValueOnce(
       "## Relevant past work (recalled)\n\n- [2026-06-08 · feed-post · ok] Backfill finished clean.",
     );
-    readIndex.mockResolvedValueOnce({ latest_summary_key: "memory/maya/v0007.md" });
+    readIndex.mockResolvedValueOnce({ memver: 7, last_compacted_memver: 7, latest_summary_key: "memory/maya/v0007.md" });
     readChunk.mockResolvedValueOnce("Working on the EXEC backfill; ledger now consistent.");
     complete.mockResolvedValueOnce(completion("Finished yesterday — ledger is consistent now."));
 
@@ -196,7 +206,7 @@ describe("recall packet grounding (0.2.0)", () => {
     const system = complete.mock.calls[0]![0].system as string;
     expect(system).toContain("Relevant past work (recalled)");
     expect(system).toContain("Backfill finished clean.");
-    expect(system).toContain("## Your memory (latest summary)");
+    expect(system).toContain("## Your working notes (newest first)");
     expect(system).toContain("ledger now consistent");
     // Recall is keyed on the inbound message + the agent's self project.
     expect(buildRecallBlock.mock.calls[0]![0]).toMatchObject({
@@ -204,21 +214,79 @@ describe("recall packet grounding (0.2.0)", () => {
       brief: "How did the backfill go?",
       skillName: "messaging-reply",
       projectId: "self/maya",
+      recall_k: 10,
+      charCap: 6000,
     });
     expect(readChunk).toHaveBeenCalledWith("memory/maya/v0007.md");
   });
 
-  it("caps an oversized memory summary with a visible omission marker", async () => {
+  it("caps an oversized rolling summary with a visible omission marker", async () => {
     getThreadDetail.mockResolvedValueOnce(thread([{ from: "operator", body: "Status?" }]));
-    readIndex.mockResolvedValueOnce({ latest_summary_key: "memory/maya/v0009.md" });
-    readChunk.mockResolvedValueOnce("x".repeat(5000));
+    readIndex.mockResolvedValueOnce({ memver: 9, last_compacted_memver: 9, latest_summary_key: "memory/maya/v0009.md" });
+    readChunk.mockResolvedValueOnce("x".repeat(200_000));
     complete.mockResolvedValueOnce(completion("All good."));
 
     await handler({ thread_id: "01THREAD", addressed_slug: "maya" });
 
     const system = complete.mock.calls[0]![0].system as string;
     expect(system).toContain("…(older memory omitted)");
-    expect(system).not.toContain("x".repeat(1300));
+    expect(system).toContain("x".repeat(50_000));
+    expect(system).not.toContain("x".repeat(80_001));
+  });
+
+  it("0.6.0: grounds on the curated memory, the newest ledger rows and rows near the question", async () => {
+    getThreadDetail.mockResolvedValueOnce(
+      thread([{ from: "operator", body: "Did you attend the executive retreat?" }]),
+    );
+    getItem.mockResolvedValueOnce({
+      ...MAYA_META,
+      memory: { last_updated: "2026-12-21", body: "# MEMORY\n\n" + "pad ".repeat(2000) + "I chaired a room at the retreat." },
+    });
+    const feed = Array.from({ length: 40 }, (_, i) => ({
+      sk: `F${i}`,
+      skill_name: "feed-post",
+      status: "ok",
+      started_at: `2026-12-22T${String(23 - (i % 24)).padStart(2, "0")}:00:00.000Z`,
+      summary: `feed post ${i}`,
+    }));
+    listExecutions.mockResolvedValueOnce([
+      ...feed,
+      { sk: "R1", skill_name: "exec-retreat", status: "ok", started_at: "2026-12-20T05:10:00.000Z", summary: "Represented policy in the 2026-12 retreat and board meeting." },
+      { sk: "OLD", skill_name: "feed-post", status: "ok", started_at: "2026-06-01T00:00:00.000Z", summary: "Notes ahead of the spring retreat planning." },
+    ]);
+    readIndex.mockResolvedValueOnce({ memver: 12, last_compacted_memver: 10, latest_summary_key: "memory/maya/v0010.md" });
+    readChunk.mockResolvedValueOnce("LONG-TERM SUMMARY");
+    readChunksSince.mockResolvedValueOnce(["note eleven", "note twelve"]);
+    complete.mockResolvedValueOnce(completion("Yes — I chaired one of the rooms."));
+
+    await handler({ thread_id: "01THREAD", addressed_slug: "maya" });
+
+    const system = complete.mock.calls[0]![0].system as string;
+    // Curated memory is whole: the fact sits ~8,000 chars in.
+    expect(system).toContain("## Your memory (curated)");
+    expect(system).toContain("I chaired a room at the retreat.");
+    // Newest first, capped per skill, so the single engagement row survives 40 feed rows.
+    expect(system).toContain("## Your recent work (newest first)");
+    expect(system).toContain("exec-retreat · ok] Represented policy in the 2026-12 retreat");
+    expect(system.match(/· feed-post · ok\] feed post/g)!.length).toBe(5);
+    // An old row outside the recent window is found by its words.
+    expect(system).toContain("## Past work near this question");
+    expect(system).toContain("spring retreat planning");
+    // Rolling memory: newest run note first, summary last.
+    expect(system.indexOf("note twelve")).toBeLessThan(system.indexOf("note eleven"));
+    expect(system.indexOf("note eleven")).toBeLessThan(system.indexOf("LONG-TERM SUMMARY"));
+    expect(readChunksSince).toHaveBeenCalledWith("maya", 10, 12);
+    expect(listExecutions).toHaveBeenCalledWith({ agent_slug: "maya", limit: 400 });
+  });
+
+  it("fail-soft: a broken ledger read still produces a reply", async () => {
+    getThreadDetail.mockResolvedValueOnce(thread([{ from: "operator", body: "ping" }]));
+    listExecutions.mockRejectedValueOnce(new Error("ddb offline"));
+    complete.mockResolvedValueOnce(completion("pong — all quiet."));
+
+    const res = await handler({ thread_id: "01THREAD", addressed_slug: "maya" });
+
+    expect(res.status).toBe("ok");
   });
 
   it("fail-soft: a broken memory read still produces a reply", async () => {

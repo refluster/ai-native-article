@@ -33,7 +33,7 @@
 import { CloudWatchClient, PutMetricDataCommand } from "@aws-sdk/client-cloudwatch";
 import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 
-import { type AgentMetaRow, agentPk } from "../shared/agent.js";
+import { type AgentMetaRow, type AgentSlug, agentPk } from "../shared/agent.js";
 import { getItem } from "../shared/ddb.js";
 import { complete } from "../shared/llm-anthropic.js";
 import {
@@ -43,8 +43,19 @@ import {
   type ThreadDetailView,
 } from "../shared/messaging.js";
 import { buildRecallBlock } from "../shared/recall-prompt.js";
-import { readIndex, readChunk } from "../shared/memory.js";
-import type { ProjectId } from "../shared/project.js";
+import { readIndex, readChunk, readChunksSince } from "../shared/memory.js";
+import { listExecutions, type ProjectId } from "../shared/project.js";
+import {
+  RECALL_CHARS,
+  RECALL_K,
+  RECENT_WORK_CHARS,
+  NEAR_QUESTION_CHARS,
+  renderCuratedMemory,
+  renderLedgerBlock,
+  renderRollingMemory,
+  selectNearQuestion,
+  selectRecentWork,
+} from "./work-context.js";
 
 const STAGE = process.env.STAGE ?? "dev";
 
@@ -61,12 +72,19 @@ const STAGE = process.env.STAGE ?? "dev";
  *         cap raised 400 → 1100 accordingly.
  *  0.5.0: group rounds (adr-0047) — every member speaks once per operator
  *         message; the prompt names the members and no longer lets a member
- *         pass because the message was "addressed to someone else". */
-const SKILL_VERSION = "0.5.0";
+ *         pass because the message was "addressed to someone else".
+ *  0.6.0: deeper grounding. The packet was three recalled rows plus the
+ *         first 1,200 chars of the rolling summary, and never read the
+ *         curated MEMORY.md — an executive could not say whether they had
+ *         attended last week's retreat. Now: the curated memory whole, the
+ *         ledger newest-first and near-the-question, ten recalled rows, and
+ *         the rolling memory newest-first (see work-context.ts). */
+const SKILL_VERSION = "0.6.0";
 
-/** Cap on the memory-summary excerpt folded into the system prompt. The
- *  rolling summary can grow; a reply needs the gist, not the archive. */
-const MEMORY_EXCERPT_CHARS = 1200;
+/** How far back the ledger read reaches, and how many run notes written
+ *  since the last compaction are read (one S3 GET each). */
+const LEDGER_SCAN_LIMIT = 400;
+const RUN_NOTES_MAX = 12;
 
 const NO_REPLY_TOKEN = "__NO_REPLY_NEEDED__";
 
@@ -119,9 +137,13 @@ const REPLY_INSTRUCTIONS = [
   "forward. Let your own perspective and judgement show. Go deeper, but stay",
   "grounded in your actual work and the notes below — never invent facts to fill",
   "the space.",
-  "When a 'Relevant past work' or 'Your memory' section is present below, treat",
-  "it as your own private notes: ground your answer in it, but never quote it",
-  "verbatim or mention that you were given notes.",
+  "The sections below headed 'Your memory', 'Your recent work', 'Past work near",
+  "this question', 'Relevant past work' and 'Your working notes' are your own",
+  "private notes and your own ledger: ground your answer in them, but never",
+  "quote them verbatim or mention that you were given notes. When the operator",
+  "asks whether you did or attended something, check these sections before",
+  "answering; if they record it, say so plainly, and if they do not, say that",
+  "your records do not show it rather than guessing either way.",
   "",
   `If the last message genuinely needs no reply — a bare acknowledgement ("Nice.`,
   `Ship it.") or a closing — output the literal token ${NO_REPLY_TOKEN} and`,
@@ -185,6 +207,8 @@ export interface MessagingReplyEvent {
 interface AgentCard {
   model: string;
   systemMd: string;
+  /** Curated MEMORY.md body (ADR-0019), when the row carries one. */
+  memoryBody?: string;
 }
 
 // ADR-0007: the AGENT#{slug}/META row is the single persona source —
@@ -202,43 +226,82 @@ async function loadAgent(slug: string): Promise<AgentCard> {
       `messaging-reply: AGENT#${slug}/META lacks model/system_prompt — PATCH the row via agents-api (ADR-0007)`,
     );
   }
-  return { model: row.model, systemMd: row.system_prompt };
+  const mem = row.memory && typeof row.memory.body === "string" ? row.memory.body : undefined;
+  return { model: row.model, systemMd: row.system_prompt, memoryBody: mem };
 }
 
 /** Assemble the grounding packet (Epic-013 §4: "answer *from your work*, not
- *  from invention"): semantic recall over the agent's own EXEC ledger keyed
- *  on the inbound message, plus the tail of the latest rolling memory
- *  summary. Both legs fail-soft — a missing Voyage key, an un-embedded
- *  ledger or an absent memory index yields a smaller packet, never a failed
- *  reply (buildRecallBlock carries the same contract internally). */
-async function assembleWorkContext(slug: string, inbound: string): Promise<string> {
+ *  from invention"). Five legs, each fail-soft on its own — a missing Voyage
+ *  key, an un-embedded ledger, an absent memory index or a failed read yields
+ *  a smaller packet, never a failed reply:
+ *
+ *    1. the curated MEMORY.md from the agent row (whole);
+ *    2. the agent's own ledger, newest first, a few rows per skill;
+ *    3. ledger rows that share words with the inbound message;
+ *    4. semantic recall over the embedded part of the ledger;
+ *    5. the rolling memory, newest first (run notes, then the summary).
+ *
+ *  Budgets and ordering live in work-context.ts. */
+async function assembleWorkContext(slug: string, inbound: string, memoryBody?: string): Promise<string> {
   const sections: string[] = [];
+  const skipped = (leg: string, err: unknown) =>
+    console.warn(JSON.stringify({ event: "messaging_reply_context_skipped", slug, leg, error: String(err) }));
 
-  // renderRecallBlock supplies its own "## Relevant past work" header and
-  // enforces RECALL_BLOCK_CHAR_CAP; empty ledger → "".
+  if (memoryBody && memoryBody.trim().length > 0) {
+    sections.push(`## Your memory (curated)\n\n${renderCuratedMemory(memoryBody)}`);
+  }
+
+  try {
+    const rows = await listExecutions({ agent_slug: slug as AgentSlug, limit: LEDGER_SCAN_LIMIT });
+    const recent = selectRecentWork(rows);
+    if (recent.length > 0) {
+      sections.push(
+        "## Your recent work (newest first)\n\n" +
+          "Your own executions and recorded engagements, most recent first.\n\n" +
+          renderLedgerBlock(recent, RECENT_WORK_CHARS),
+      );
+    }
+    const near = selectNearQuestion(rows, inbound, new Set(recent.map((r) => r.sk)));
+    if (near.length > 0) {
+      sections.push(
+        "## Past work near this question\n\n" +
+          "Older entries from your ledger that share terms with the operator's message.\n\n" +
+          renderLedgerBlock(near, NEAR_QUESTION_CHARS, "matches"),
+      );
+    }
+  } catch (err) {
+    skipped("ledger", err);
+  }
+
+  // renderRecallBlock supplies its own "## Relevant past work" header;
+  // empty or un-embedded ledger → "".
   const recallBlock = await buildRecallBlock({
     caller_agent_slug: slug,
     brief: inbound.slice(0, 300),
     skillName: "messaging-reply",
     projectId: `self/${slug}` as ProjectId,
+    recall_k: RECALL_K,
+    charCap: RECALL_CHARS,
   });
   if (recallBlock) sections.push(recallBlock.trim());
 
   try {
     const idx = await readIndex(slug);
-    const key = idx?.latest_summary_key ?? idx?.latest_chunk_key ?? undefined;
-    if (key) {
-      const chunk = await readChunk(key);
-      const excerpt =
-        chunk.length > MEMORY_EXCERPT_CHARS
-          ? `${chunk.slice(0, MEMORY_EXCERPT_CHARS)}\n…(older memory omitted)`
-          : chunk;
-      sections.push(`## Your memory (latest summary)\n\n${excerpt.trim()}`);
+    if (idx) {
+      const summaryKey = idx.latest_summary_key ?? undefined;
+      const summary = summaryKey ? await readChunk(summaryKey) : undefined;
+      // Run notes are the chunks written after the last compaction. With no
+      // compaction yet, every chunk is a run note; read only the newest few.
+      const to = idx.memver ?? 0;
+      const from = Math.max(idx.last_compacted_memver ?? 0, to - RUN_NOTES_MAX);
+      let notes: string[] = [];
+      if (to > from) notes = await readChunksSince(slug, from, to);
+      else if (!summaryKey && idx.latest_chunk_key) notes = [await readChunk(idx.latest_chunk_key)];
+      const rolling = renderRollingMemory(notes, summary);
+      if (rolling.length > 0) sections.push(`## Your working notes (newest first)\n\n${rolling}`);
     }
   } catch (err) {
-    console.warn(
-      JSON.stringify({ event: "messaging_reply_memory_skipped", slug, error: String(err) }),
-    );
+    skipped("rolling_memory", err);
   }
 
   return sections.join("\n\n");
@@ -368,7 +431,7 @@ async function replyOnce(event: MessagingReplyEvent): Promise<MessagingReplyResu
 
   const agent = await loadAgent(addressed_slug);
   const transcript = buildTranscript(detail.messages, addressed_slug);
-  const workContext = await assembleWorkContext(addressed_slug, trigger.body);
+  const workContext = await assembleWorkContext(addressed_slug, trigger.body, agent.memoryBody);
   const groupContext = detail.group ? groupInstructions(addressed_slug, detail.participants) : "";
 
   // complete() throws on stop_reason==='max_tokens' — that IS the W-1
