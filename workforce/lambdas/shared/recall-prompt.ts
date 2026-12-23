@@ -46,6 +46,9 @@ export interface BuildRecallBlockInput {
   /** Optional post-retrieval filter (e.g. the board reply keeps only
    *  internal-project executions, ADR-0034). Applied before rendering. */
   filter?: (result: RecallResult) => boolean;
+  /** Char budget for the rendered block; undefined → RECALL_BLOCK_CHAR_CAP.
+   *  A conversational caller (messaging-reply) passes a larger one. */
+  charCap?: number;
 }
 
 /**
@@ -74,14 +77,17 @@ export async function buildRecallBlock(input: BuildRecallBlockInput): Promise<st
     );
     return "";
   }
-  return renderRecallBlock(input.filter ? results.filter(input.filter) : results);
+  return renderRecallBlock(input.filter ? results.filter(input.filter) : results, input.charCap);
 }
 
 /** Render recalled executions to a markdown block under
  *  RECALL_BLOCK_CHAR_CAP. Results are relevance-ranked (top-k cosine), so on
  *  overflow we keep the most-relevant prefix and append a VISIBLE omission
  *  marker. A single entry that alone exceeds the cap throws (C-4). */
-export function renderRecallBlock(results: RecallResult[]): string {
+export function renderRecallBlock(
+  results: RecallResult[],
+  charCap: number = RECALL_BLOCK_CHAR_CAP,
+): string {
   if (results.length === 0) return "";
   const header =
     "\n## Relevant past work (recalled)\n\nThese are your own earlier executions, surfaced because they resemble the task at hand. Draw on them where useful.\n\n";
@@ -90,12 +96,12 @@ export function renderRecallBlock(results: RecallResult[]): string {
   let omitted = 0;
   for (let i = 0; i < results.length; i++) {
     const line = renderRecallLine(results[i]!);
-    if (line.length > RECALL_BLOCK_CHAR_CAP) {
+    if (line.length > charCap) {
       throw new Error(
-        `recall: single entry (${line.length} chars) exceeds RECALL_BLOCK_CHAR_CAP=${RECALL_BLOCK_CHAR_CAP} — raise the cap or bound artifact_ref.summary`,
+        `recall: single entry (${line.length} chars) exceeds RECALL_BLOCK_CHAR_CAP (${charCap}) — raise the cap or bound artifact_ref.summary`,
       );
     }
-    if (used + line.length + 1 > RECALL_BLOCK_CHAR_CAP) {
+    if (used + line.length + 1 > charCap) {
       omitted = results.length - i;
       break;
     }
