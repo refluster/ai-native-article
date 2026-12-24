@@ -81,8 +81,7 @@ differently":
   every other single-shared-partition row family in this table (`FEED` via
   `gsi3pk`) still names its family in `pk`, and `sk` alone must remain
   self-describing when this table is browsed row-by-row (a real operational
-  habit — see `peas-enterprise-blueprint-comparison.md`'s worked
-  `aws dynamodb get-item` examples against `PERF#*`).
+  habit — e.g. `aws dynamodb get-item` reads against `PERF#*` rows).
 - **Scope grammar**: `skill:{skill_name}` / `project:{project_id}`
   (machine-derived from the source ledger row, never chosen by the LLM
   distillation pass) or one value from the closed cross-cutting vocabulary

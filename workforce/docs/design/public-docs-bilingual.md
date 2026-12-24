@@ -3,7 +3,7 @@
 - **Status**: Implemented 2026-10-19 (this PR); design rules in
   [`../../DESIGN.md` §Docs](../../DESIGN.md#docs)
 - **Routes**: `/docs` (index), `/docs/:slug` (capabilities · whitepaper ·
-  founding-story · manifesto · book-production · asp-cloud-dev-review), and
+  founding-story · manifesto · book-production), and
   the landing page's *Read before you sign in* grid. **New routes: none** —
   the edition is `?lang=ja|en` only, per
   [`docs/adr/adr-0005-bilingual-article-editions.md`](../../../docs/adr/adr-0005-bilingual-article-editions.md)
@@ -53,7 +53,6 @@ manifest.json  — 1 行 = 1 文書。slug が同一性（ADR-0005: one row, one
 | founding-story | Founding story · 2026-09 | 創業ストーリー · 2026-09 |
 | manifesto | Manifesto | マニフェスト |
 | book-production | Book production · v1.0 · 2026-10 | 書籍制作 · v1.0 · 2026-10 |
-| asp-cloud-dev-review | Development review · asp-cloud · 2026-10-10 | 開発レビュー · asp-cloud · 2026-10-10 |
 
 founding-story の日本語タイトルは「人間ひとり、AI 58体」（運営者決定、句点なし）。
 
