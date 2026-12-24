@@ -54,7 +54,7 @@ describe('PUBLIC_DOCS', () => {
     expect(docEdition(doc!, 'en').packTitle).not.toBe(docEdition(doc!, 'ja').packTitle);
   });
 
-  it('registers the seven documents, each with a bundled body in both languages', async () => {
+  it('registers the six documents, each with a bundled body in both languages', async () => {
     expect(PUBLIC_DOCS.map(d => d.slug)).toEqual([
       'executive-retreat-2026-12',
       'capabilities',
@@ -62,7 +62,6 @@ describe('PUBLIC_DOCS', () => {
       'founding-story',
       'manifesto',
       'book-production',
-      'asp-cloud-dev-review',
     ]);
     for (const e of EDITIONS) {
       expect(e.html.length, `${e.slug} ${e.lang} body`).toBeGreaterThan(10_000);

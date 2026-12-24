@@ -10,10 +10,6 @@
 // Every manifest edition must have a file in the glob — a missing one
 // throws at module load (C-4), before any reader can hit it, rather than
 // rendering an empty document.
-//
-// The asp-cloud development review (asp-cloud-dev-review) is the first
-// document whose numbers come from an external project's repo — the
-// source report is PSVL/asp-cloud docs/reports/dev-review-pr1000-2026-10-10.md.
 
 import { DOC_LANGUAGES, PUBLIC_DOCS, type DocLanguage } from './docs';
 

@@ -1,6 +1,6 @@
 // Public documents — the capabilities account, the whitepaper, the founding
-// story, the manifesto, the book production process and the asp-cloud
-// development review, rendered by the SPA at /docs/:slug in two editions
+// story, the manifesto, the book production process and the executive
+// retreat page, rendered by the SPA at /docs/:slug in two editions
 // (Japanese and English).
 //
 // The documents are HTML fragments under src/content/docs/ (one `<section>`

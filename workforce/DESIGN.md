@@ -267,7 +267,7 @@ the Research index widens to 1200px because it carries the console's
 
 `/docs` and `/docs/:slug` render the public documents (the capabilities
 account, the whitepaper, the founding story, the manifesto, the book
-production process, the asp-cloud development review) from HTML fragments
+production process, the executive retreat page) from HTML fragments
 bundled into the app (`src/content/docs/<slug>.<lang>.html`, registered in
 `manifest.json`), painted by `.docs-prose` in `index.css`:
 the documents' own class vocabulary (`cover`, `eyebrow`, `lede`, `card`,
