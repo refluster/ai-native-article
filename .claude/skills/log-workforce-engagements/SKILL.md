@@ -51,9 +51,28 @@ node .claude/skills/log-workforce-engagements/scripts/log-engagements.mjs \
 ```
 
 Flags: `--rows <file>` (required), `--project <id>` (default `agent-workforce`),
-`--stage <dev|prod>` (default `prod`), `--dry-run`. Per-row `project` / `status`
-override the defaults. Exit 0 = all rows recorded; exit 1 = ≥1 failed (the rest
-still ran — re-run with a rows file trimmed to the failures).
+`--stage <dev|prod>` (default `prod`), `--dry-run`, `--check`, `--via <aws|actions>`
+(default `aws`). Per-row `project` / `status` override the defaults. Exit 0 = all
+rows recorded; exit 1 = ≥1 failed (the rest still ran: re-run the same file, rows
+in `<rows>.receipt.json` are skipped); exit 2 = refused, nothing written.
+
+### No AWS credentials: `--via actions`
+
+A chat session has neither AWS credentials nor, often, network access to the API.
+`--via actions` dispatches
+[`workforce-record-engagement.yml`](../../../.github/workflows/workforce-record-engagement.yml)
+once per row and waits for each run, because that workflow's concurrency group
+keeps one pending run and cancels the others. The run mints the token, writes and
+reads the row back. Its inputs show in a **public** run log.
+
+### Panel file: every participant, or nothing
+
+`outsource-to-workforce`'s `session-panel` profile writes a rows file of the shape
+`{ participants, project, skill, uri, rows }`. For that shape the script refuses
+the whole batch when a participant has no row, a summary is empty, or a row looks
+unfit for a public record (a named person, private links, internal wording). A
+row that a human has judged fine takes `"public_ok": "<why>"`. `--check` runs the
+same test, prints every row in full and writes nothing.
 
 ### Row shape
 

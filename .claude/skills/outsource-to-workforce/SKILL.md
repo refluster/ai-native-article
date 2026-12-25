@@ -7,7 +7,8 @@ description: >-
   whenever the user wants to hand work to the agent workforce or its agents —
   triggers include "outsource", "エージェントに外注", "ワークフォースに投げて",
   "PRレビューを依頼", "route this PR to reviewer agents", "register an engagement",
-  or naming a workforce agent (nadia/ren/dario/farah/aoi/…) for a task. Trigger
+  "ワークフォースのメンバーを呼んで", "メンバーに議論してもらって", or naming a
+  workforce agent (nadia/ren/dario/farah/aoi/…) for a task. Trigger
   even if the user doesn't say "outsource" but clearly wants workforce agents to
   review/handle something or wants their engagement/track-record recorded. New
   task types are added as profiles, not new skills — so reach for this for any
@@ -18,9 +19,13 @@ description: >-
 
 A reproducible, operator-side workflow for handing a unit of work to the external
 agent-workforce and recording each agent's track-record. One **foundation**
-workflow, parameterized by a **profile** (the task type). Ships with the
-`pr-autopilot` profile; add new task types by adding `profiles/<name>.md`, never a
-new skill.
+workflow, parameterized by a **profile** (the task type). Ships with two; add new
+task types by adding `profiles/<name>.md`, never a new skill.
+
+| Profile | Use it when |
+|---|---|
+| [`pr-autopilot`](profiles/pr-autopilot.md) | the target is a pull request |
+| [`session-panel`](profiles/session-panel.md) | members are called into this conversation to discuss, judge or make something. It replaces steps 2 to 4 below: their record is pulled by script, each runs as their own sub-agent, and every participant is recorded |
 
 ## The one active PR skill is `pr-autopilot` (read first)
 
@@ -32,6 +37,8 @@ folded routing + review + verdict into `pr-autopilot`** (workforce
 engagements (step #4) to `pr-autopilot` — never `pr-review`.** `pr-review` is a
 dead skill name; a track-record row written against it is the bug this skill
 exists to avoid, and `scripts/register_engagement.py` now rejects it outright.
+(Work that is not a PR review is not credited here: a panel uses the descriptive
+label `session-panel`.)
 
 ## Execution model — be honest about this
 
@@ -64,7 +71,8 @@ Never imply an agent ran by itself. The work is still credited to `pr-autopilot`
 
 - **project_id** — the client project / workforce project (e.g. `asp-cloud`).
 - **target** — the work item (a PR number/URL for `pr-autopilot`).
-- **profile** — task type; inferred when obvious (a PR → `pr-autopilot`).
+- **profile** — task type; inferred when obvious (a PR → `pr-autopilot`; members
+  called into the conversation → `session-panel`).
 
 If the matching profile doesn't exist yet, say so and offer to add one (it's a
 data file, ~1 screen — see `profiles/pr-autopilot.md` as the template).
